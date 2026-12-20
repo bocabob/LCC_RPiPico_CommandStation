@@ -220,10 +220,70 @@ Follow Raspberry Pi's "Hardware design with RP2350" minimal RP2350B design for t
   - the fan;
   - Emergency Off → `CallbacksPower_layout_toggle()`'s off path, through `_publish_state()`;
   - the Blue/Gold LEDs;
-  - the LCC bus voltage and the bridge temperature, on the console and the meters.
+  - the LCC bus voltage, on the console and the meters;
+  - the bridge temperature: "Temperature monitoring", below.
 - **The IDE:** Tools > Board "Pimoroni PicoPlus2W", Flash "16MB (Sketch: 14MB, FS: 2MB)", the menu entry
   that keeps the 2 MB LittleFS the firmware upgrade needs. The core finds the PSRAM's size at boot
   (`psram_detect()`), so an empty footprint does no harm. Check that it reports none.
+
+## Temperature monitoring (the user, 2026-12-20)
+
+int_v2 has no sensor. Nothing watches D5/D6 or the FETs: the DRV8701E's thermal shutdown senses only its
+own die. At 8 A without a fan, int_v2's D5 and D6 reached about 83 °C (`int_v2_bringup.md` B8). v3 reads
+`BRIDGE_TEMP` and acts on it, as the Booster does with its sensor (the Booster's `work_plan.md`,
+"Temperature cut-off").
+
+- **The sensor:** RT801, a 10k NTC from gp44 to GND, with 10k from ADC_AVDD.
+  - Its pads are GND and gp44, while D5 and D6 sit on KOUT and KIN, which swing with the bridge (v3's
+    netlist). So it goes beside them on ground copper, not on their pads, and reads below them. The v3
+    bench measures by how much.
+  - B is 3380 K as drawn. LCSC C2889056, named in its description, is 3435 K. The firmware takes B as a
+    define, set to the part fitted.
+- **Reading it:**
+  - In the 58 µs tick's slow rotation, with the other slow channels (above). Core 1 averages the raw
+    counts to about one reading a second, and the B equation turns them into °C off the tick.
+  - Judged where the short-circuit trip is judged (`callbacks_protect.*`), and cut through the same
+    latch, so a thermal trip holds and is announced the way a short is.
+  - A reading near either end of the ADC's range is a sensor fault (open or shorted), not a temperature:
+    "no reading", `0x8000`, as a booster's status record carries it (`BOOSTER_STATION_PROTOCOL.md`).
+- **Settings,** in the CDI, appended (an `EEPROM_VERSION` bump, then `py tools/check_cdi.py --fix-array`):
+  - Temperature Warning and Temperature Cut-off, in °C, as the Booster's;
+  - Fan On Temperature;
+  - four producer events, Thermal Trip, Thermal Clear, Temperature Warning and Temperature Normal, as
+    the Booster's CDI has them;
+  - the reading itself, read-only, as the Booster's "Temperature (0.1 deg C)".
+  - **Defaults come from v3's own 8 A run, not the Booster's 60 °C and 75 °C.** Its sensor reads about
+    8 °C below its D5. RT801 sits next to D5/D6, which reached 83 °C on int_v2 at 8 A without a fan, so
+    a 75 °C cut-off would trip such a board at full current. The SS10P4s are rated to 150 °C.
+- **At or over the cut-off:**
+  - the main track goes off, with reason "thermal" on the Status page and in this station's row on the
+    Boosters page;
+  - Thermal Trip is produced;
+  - it stays off until the track is turned on again, which produces Thermal Clear. A reading still at or
+    over the cut-off cuts it again. These are the Booster's rules (the user, 2026-11-13).
+- **At or over the warning:** Temperature Warning is produced, and Temperature Normal once the reading is
+  a few degrees below again.
+- **The fan:** on while the main track is on, as on int_v2. Also on at or over the Fan On Temperature with
+  the track off, until a few degrees below it, so D5/D6 cool after a trip.
+- **Where it shows:**
+  - the Status page, beside the track current;
+  - this station's row on the Boosters page, where each booster shows its own;
+  - the console, in `mcur` or a `temp` of its own;
+  - JMRI: the CDI's reading. JMRI's meter manager makes voltage and current meters. Check in its jar
+    whether it takes a temperature block before sending one.
+- **Decided (the user, 2026-12-20):**
+  1. A thermal trip follows the CDI's Trip Scope, as a short does: this district only by default, or the
+     whole layout through Emergency Off.
+  2. A sensor fault is a warning only, and the track runs on, as on the Booster: this station's main track
+     is booster 0 on the Boosters page and in the console, so it behaves as the others do. The warning
+     shows wherever the reading does, and the cut-off cannot act until the sensor reads again.
+- **v3's bring-up checks it:**
+  - an 8 A run with and without the fan: RT801's reading against a thermocouple pasted on D5's pad and
+    one beside RT801;
+  - the cut-off, set below the reading: the track goes off, Thermal Trip; on again, Thermal Clear;
+  - the fan by temperature, with the track off;
+  - a sensor fault, RT801 shorted with tweezers, the main track off: "no reading" and the warning, and
+    the track still turns on.
 
 ## Open decisions (yours)
 
@@ -249,3 +309,4 @@ Follow Raspberry Pi's "Hardware design with RP2350" minimal RP2350B design for t
    - or INJ_OUT (only U402's output: it shows U402 has failed even with J303's shunt off).
 6. **Pin swaps for the layout.** Any signal marked "out" or "in" without a slice or a peripheral can trade
    places with another such signal, if rules 1-3 hold. The ADC signals can trade among gp40-46.
+7. **Temperature monitoring:** decided 2026-12-20 ("Temperature monitoring", above).
