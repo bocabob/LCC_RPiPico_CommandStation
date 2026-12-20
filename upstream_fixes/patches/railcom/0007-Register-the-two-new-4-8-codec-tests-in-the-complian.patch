@@ -1,0 +1,52 @@
+From c9166b60e3755e23007d16eb87123f556be1abe8 Mon Sep 17 00:00:00 2001
+From: Bob <bocabobgamble@gmail.com>
+Date: Wed, 23 Sep 2026 12:57:59 -0400
+Subject: [PATCH 7/7] Register the two new 4/8-codec tests in the compliance
+ database
+
+Jim Kueneman's review of this PR, commit 1: the compliance validator failed
+on this PR's head because DCC-S9.3.2-DEC-008 and DCC-S9.3.2-CS-010 code-tag
+DccRailcomUtilities.encode_byte_matches_spec_table and
+.decode_byte_reserved_codewords_invalid but the database didn't list either
+under refs.tests. Added both entries. validate_compliance.py --strict:
+213 errors before this commit, 211 after -- exactly these two, zero new
+ones (the remaining 211 are a pre-existing, repo-wide HIL-tag registration
+gap across many unrelated compliance IDs, confirmed by diffing the error
+list against the baseline before touching anything).
+
+Co-Authored-By: Claude Sonnet 5 <noreply@anthropic.com>
+---
+ documentation/compliance/compliance.data.js | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/documentation/compliance/compliance.data.js b/documentation/compliance/compliance.data.js
+index 9d29c57..cb36442 100644
+--- a/documentation/compliance/compliance.data.js
++++ b/documentation/compliance/compliance.data.js
+@@ -6989,6 +6989,11 @@ window.COMPLIANCE =
+                 "name": "DccRailcomUtilities.round_trip_all_values",
+                 "file": "dcc_railcom_utilities_Test.cxx",
+                 "desc": "encode/decode round-trips all 64 values"
++              },
++              {
++                "name": "DccRailcomUtilities.encode_byte_matches_spec_table",
++                "file": "dcc_railcom_utilities_Test.cxx",
++                "desc": "every one of the 64 encoded code words matches the S-9.3.2 Table 2 value at that index"
+               }
+             ],
+             "hilChecks": []
+@@ -7037,6 +7042,11 @@ window.COMPLIANCE =
+                 "name": "DccRailcomUtilities.decode_byte_invalid_0x00",
+                 "file": "dcc_railcom_utilities_Test.cxx",
+                 "desc": "rejects an invalid code word"
++              },
++              {
++                "name": "DccRailcomUtilities.decode_byte_reserved_codewords_invalid",
++                "file": "dcc_railcom_utilities_Test.cxx",
++                "desc": "rejects the three S-9.3.2 Table 2 reserved four-ones code words (0xE1, 0xC3, 0x87)"
+               }
+             ],
+             "hilChecks": []
+-- 
+2.52.0.windows.1
+

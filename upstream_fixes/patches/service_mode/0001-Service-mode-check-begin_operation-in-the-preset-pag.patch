@@ -1,0 +1,140 @@
+From 49fff391e5a363641e3d8ddba85f12af105c3cfc Mon Sep 17 00:00:00 2001
+From: Bob <bocabobgamble@gmail.com>
+Date: Sat, 19 Sep 2026 11:49:59 -0400
+Subject: [PATCH 1/7] Service mode: check begin_operation() in the
+ preset/page-select handoff
+
+The address, paged and register primitives start a second operation from
+the completion callback of the first (preset -> command, page select ->
+data access) and ignore the return value of begin_operation(). When the
+shared service-mode context is not idle at that moment, begin_operation()
+returns false without doing anything, but the primitive's state has already
+advanced (COMMAND / DATA_ACCESS): no packet is queued, no completion
+callback ever arrives, and because the state never returns to IDLE every
+later call of that primitive is rejected as well.
+
+Check the return value; on failure return the primitive to IDLE and report
+DCC_SERVICE_MODE_BUSY through on_complete.
+
+The same pattern in the task layer was found on hardware (see the next
+commit: `detect` hung for 10-20 minutes with no output); these three
+primitives were fixed by inspection and not separately reproduced.
+
+Co-Authored-By: Claude Sonnet 5 <noreply@anthropic.com>
+---
+ src/dcc/dcc_service_mode_address.c  | 22 ++++++++++++++++++++--
+ src/dcc/dcc_service_mode_paged.c    | 17 ++++++++++++++++-
+ src/dcc/dcc_service_mode_register.c | 22 ++++++++++++++++++++--
+ 3 files changed, 56 insertions(+), 5 deletions(-)
+
+diff --git a/src/dcc/dcc_service_mode_address.c b/src/dcc/dcc_service_mode_address.c
+index 6a0f885..cc0dbb6 100644
+--- a/src/dcc/dcc_service_mode_address.c
++++ b/src/dcc/dcc_service_mode_address.c
+@@ -105,13 +105,31 @@ static void _on_preset_complete(dcc_service_mode_result_t result) {
+     _active_context->address_state = ADDRESS_STATE_COMMAND;
+     _build_register_packet(&packet, 1, _active_context->address, _active_context->is_write);
+ 
++    bool started;
++
+     if (_active_context->is_write) {
+ 
+-        _active_context->interface->begin_operation(&packet, &_on_command_complete, true, DCC_SERVICE_MODE_COMMAND_REPEAT, DCC_SERVICE_MODE_RECOVERY_COUNT_LONG);
++        started = _active_context->interface->begin_operation(&packet, &_on_command_complete, true, DCC_SERVICE_MODE_COMMAND_REPEAT, DCC_SERVICE_MODE_RECOVERY_COUNT_LONG);
+ 
+     } else {
+ 
+-        _active_context->interface->begin_operation(&packet, &_on_command_complete, false, DCC_SERVICE_MODE_COMMAND_REPEAT, 0);
++        started = _active_context->interface->begin_operation(&packet, &_on_command_complete, false, DCC_SERVICE_MODE_COMMAND_REPEAT, 0);
++
++    }
++
++    /* begin_operation() refuses to start when the shared context is not idle.
++     * Fail cleanly rather than leave this state machine stuck in COMMAND with
++     * no completion callback ever arriving (which would also reject every
++     * later call, since the state never returns to IDLE). */
++    if (!started) {
++
++        _active_context->address_state = ADDRESS_STATE_IDLE;
++
++        if (_active_context->interface->on_complete) {
++
++            _active_context->interface->on_complete(DCC_SERVICE_MODE_BUSY);
++
++        }
+ 
+     }
+ 
+diff --git a/src/dcc/dcc_service_mode_paged.c b/src/dcc/dcc_service_mode_paged.c
+index 0304369..7d3fa96 100644
+--- a/src/dcc/dcc_service_mode_paged.c
++++ b/src/dcc/dcc_service_mode_paged.c
+@@ -102,7 +102,22 @@ static void _on_page_select_complete(dcc_service_mode_result_t result) {
+      * select's own ACK result is not required to proceed. */
+     _active_context->paged_state = PAGED_STATE_DATA_ACCESS;
+     _build_register_packet(&packet, _active_context->data_register, _active_context->data_value, _active_context->is_write);
+-    _active_context->interface->begin_operation(&packet, &_on_data_access_complete, _active_context->is_write, DCC_SERVICE_MODE_COMMAND_REPEAT, DCC_SERVICE_MODE_RECOVERY_COUNT);
++
++    /* begin_operation() refuses to start when the shared context is not idle.
++     * Fail cleanly rather than leave paged_state stuck in DATA_ACCESS with no
++     * completion callback ever arriving (which would also reject every later
++     * paged call, since the state never returns to IDLE). */
++    if (!_active_context->interface->begin_operation(&packet, &_on_data_access_complete, _active_context->is_write, DCC_SERVICE_MODE_COMMAND_REPEAT, DCC_SERVICE_MODE_RECOVERY_COUNT)) {
++
++        _active_context->paged_state = PAGED_STATE_IDLE;
++
++        if (_active_context->interface->on_complete) {
++
++            _active_context->interface->on_complete(DCC_SERVICE_MODE_BUSY);
++
++        }
++
++    }
+ 
+ }
+ 
+diff --git a/src/dcc/dcc_service_mode_register.c b/src/dcc/dcc_service_mode_register.c
+index 4191674..74783a0 100644
+--- a/src/dcc/dcc_service_mode_register.c
++++ b/src/dcc/dcc_service_mode_register.c
+@@ -104,17 +104,35 @@ static void _on_preset_complete(dcc_service_mode_result_t result) {
+     _active_context->register_state = REGISTER_STATE_COMMAND;
+     _build_register_packet(&packet, _active_context->register_number, _active_context->value, _active_context->is_write);
+ 
++    bool started;
++
+     if (_active_context->is_write) {
+ 
+         uint8_t recovery = (_active_context->register_number == 1)
+                            ? DCC_SERVICE_MODE_RECOVERY_COUNT_LONG
+                            : DCC_SERVICE_MODE_RECOVERY_COUNT;
+ 
+-        _active_context->interface->begin_operation(&packet, &_on_command_complete, true, DCC_SERVICE_MODE_COMMAND_REPEAT, recovery);
++        started = _active_context->interface->begin_operation(&packet, &_on_command_complete, true, DCC_SERVICE_MODE_COMMAND_REPEAT, recovery);
+ 
+     } else {
+ 
+-        _active_context->interface->begin_operation(&packet, &_on_command_complete, false, DCC_SERVICE_MODE_REGISTER_VERIFY_REPEAT, 0);
++        started = _active_context->interface->begin_operation(&packet, &_on_command_complete, false, DCC_SERVICE_MODE_REGISTER_VERIFY_REPEAT, 0);
++
++    }
++
++    /* begin_operation() refuses to start when the shared context is not idle.
++     * Fail cleanly rather than leave this state machine stuck in COMMAND with
++     * no completion callback ever arriving (which would also reject every
++     * later call, since the state never returns to IDLE). */
++    if (!started) {
++
++        _active_context->register_state = REGISTER_STATE_IDLE;
++
++        if (_active_context->interface->on_complete) {
++
++            _active_context->interface->on_complete(DCC_SERVICE_MODE_BUSY);
++
++        }
+ 
+     }
+ 
+-- 
+2.52.0.windows.1
+

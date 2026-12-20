@@ -1,0 +1,291 @@
+From cd1e0fba4cd611b11b607660ea247306c4f9fcee Mon Sep 17 00:00:00 2001
+From: Bob <bocabobgamble@gmail.com>
+Date: Wed, 23 Sep 2026 13:23:32 -0400
+Subject: [PATCH 5/7] Test begin_operation failure for the
+ paged/address/register primitives
+
+Jim Kueneman's review of this PR asked for coverage of the actual failure
+path this PR adds checks for -- nothing in the suite previously made
+begin_operation() itself return false. Extended each file's mock with an
+opt-in begin_operation_fail_on_call (0 = disabled, N = the Nth call fails),
+backward compatible with every existing test.
+
+Two tests per primitive: the first begin_operation call (page-select /
+page-preset) failing to start, and the second (the actual data/command
+step, triggered from the first step's own completion callback) failing to
+start. Both confirm the shared-context state resets to IDLE either way -- a
+following call must be accepted, not rejected by a stuck state -- matching
+what this PR's own fix (paged) and pre-existing behavior (address,
+register) do.
+
+Co-Authored-By: Claude Sonnet 5 <noreply@anthropic.com>
+---
+ src/dcc/dcc_service_mode_address_Test.cxx  | 52 ++++++++++++++++++
+ src/dcc/dcc_service_mode_paged_Test.cxx    | 61 ++++++++++++++++++++++
+ src/dcc/dcc_service_mode_register_Test.cxx | 52 ++++++++++++++++++
+ 3 files changed, 165 insertions(+)
+
+diff --git a/src/dcc/dcc_service_mode_address_Test.cxx b/src/dcc/dcc_service_mode_address_Test.cxx
+index f569670..510ce21 100644
+--- a/src/dcc/dcc_service_mode_address_Test.cxx
++++ b/src/dcc/dcc_service_mode_address_Test.cxx
+@@ -26,6 +26,7 @@ static dcc_packet_t last_begin_packet;
+ static dcc_service_mode_step_callback_t last_begin_callback;
+ static uint32_t begin_operation_count;
+ static bool begin_operation_return;
++static uint32_t begin_operation_fail_on_call;  /* 0 = disabled; N = the Nth call (1-based) returns false */
+ static bool common_idle_value;
+ 
+ static dcc_service_mode_result_t complete_result;
+@@ -48,6 +49,12 @@ static bool mock_begin_operation(const dcc_packet_t *packet,
+     last_recovery_count = recovery_count;
+     begin_operation_count++;
+ 
++    if (begin_operation_fail_on_call != 0 && begin_operation_count == begin_operation_fail_on_call) {
++
++        return false;
++
++    }
++
+     return begin_operation_return;
+ 
+ }
+@@ -72,6 +79,7 @@ static void reset_mocks(void) {
+     last_begin_callback = NULL;
+     begin_operation_count = 0;
+     begin_operation_return = true;
++    begin_operation_fail_on_call = 0;
+     last_is_write_operation = false;
+     last_command_repeat = 0;
+     last_recovery_count = 0;
+@@ -270,6 +278,50 @@ TEST(DccServiceModeAddress, write_busy_rejected) {
+ 
+ }
+ 
++// Jim Kueneman's review of upstream PR #2 (2026-09-23): confirmed _begin_with_preset() already
++// resets address_state to IDLE on a failed preset start (unlike paged's equivalent, which did
++// not -- see dcc_service_mode_paged_Test.cxx). Untested either way; pins it down.
++TEST(DccServiceModeAddress, write_preset_begin_operation_fails_resets_to_idle) {
++
++    reset_mocks();
++    interface_dcc_service_mode_address_t interface = make_interface();
++    DccServiceModeAddress_initialize(&test_context, &interface);
++
++    begin_operation_fail_on_call = 1;  /* the page-preset call itself fails to start */
++    EXPECT_FALSE(DccServiceModeAddress_write(&test_context, 1));
++    EXPECT_EQ(begin_operation_count, (uint32_t)1);
++    EXPECT_EQ(complete_count, (uint32_t)0);  /* no callback for a call that never started */
++
++    /* A following call must be accepted, not rejected by a stuck address_state. */
++    begin_operation_fail_on_call = 0;
++    EXPECT_TRUE(DccServiceModeAddress_write(&test_context, 1));
++    EXPECT_EQ(begin_operation_count, (uint32_t)2);
++
++}
++
++TEST(DccServiceModeAddress, write_command_begin_operation_fails_completes_busy) {
++
++    reset_mocks();
++    interface_dcc_service_mode_address_t interface = make_interface();
++    DccServiceModeAddress_initialize(&test_context, &interface);
++
++    DccServiceModeAddress_write(&test_context, 1);
++    ASSERT_NE(last_begin_callback, (dcc_service_mode_step_callback_t)NULL);
++
++    begin_operation_fail_on_call = 2;  /* the address-command call fails to start */
++    last_begin_callback(DCC_SERVICE_MODE_SUCCESS);  /* preset completes, triggers the command */
++
++    EXPECT_EQ(begin_operation_count, (uint32_t)2);
++    EXPECT_EQ(complete_count, (uint32_t)1);
++    EXPECT_EQ(complete_result, DCC_SERVICE_MODE_BUSY);
++
++    /* A following call must be accepted, not rejected by a stuck address_state. */
++    begin_operation_fail_on_call = 0;
++    EXPECT_TRUE(DccServiceModeAddress_write(&test_context, 1));
++    EXPECT_EQ(begin_operation_count, (uint32_t)3);
++
++}
++
+ // ============================================================================
+ // Command proceeds after the preset regardless of the preset's ACK result
+ // ============================================================================
+diff --git a/src/dcc/dcc_service_mode_paged_Test.cxx b/src/dcc/dcc_service_mode_paged_Test.cxx
+index e55b51a..5e94424 100644
+--- a/src/dcc/dcc_service_mode_paged_Test.cxx
++++ b/src/dcc/dcc_service_mode_paged_Test.cxx
+@@ -25,6 +25,7 @@ static dcc_packet_t captured_packets[8];
+ static dcc_service_mode_step_callback_t captured_callbacks[8];
+ static uint32_t begin_operation_count;
+ static bool begin_operation_return;
++static uint32_t begin_operation_fail_on_call;  /* 0 = disabled; N = the Nth call (1-based) returns false */
+ static bool common_idle_value;
+ 
+ static dcc_service_mode_result_t complete_result;
+@@ -51,6 +52,12 @@ static bool mock_begin_operation(const dcc_packet_t *packet,
+ 
+     begin_operation_count++;
+ 
++    if (begin_operation_fail_on_call != 0 && begin_operation_count == begin_operation_fail_on_call) {
++
++        return false;
++
++    }
++
+     return begin_operation_return;
+ 
+ }
+@@ -75,6 +82,7 @@ static void reset_mocks(void) {
+     memset(captured_callbacks, 0, sizeof(captured_callbacks));
+     begin_operation_count = 0;
+     begin_operation_return = true;
++    begin_operation_fail_on_call = 0;
+     memset(captured_is_write, 0, sizeof(captured_is_write));
+     memset(captured_recovery_count, 0, sizeof(captured_recovery_count));
+     common_idle_value = true;
+@@ -310,6 +318,59 @@ TEST(DccServiceModePaged, write_cv1025_rejected) {
+ 
+ }
+ 
++// Jim Kueneman's review of upstream PR #2 (2026-09-23): DccServiceModePaged_write()/_verify()
++// returned begin_operation()'s result directly without resetting paged_state on failure,
++// leaving it stuck in PAGE_SELECT forever -- every later paged call rejected. Fixed by
++// resetting to PAGED_STATE_IDLE on a failed start, matching what the address/register
++// primitives already did. This pins the fix down: the page-select begin_operation itself
++// fails, and a FOLLOWING call must be accepted, not rejected by a stuck state.
++TEST(DccServiceModePaged, write_page_select_begin_operation_fails_resets_to_idle) {
++
++    reset_mocks();
++    interface_dcc_service_mode_paged_t interface = make_interface();
++    DccServiceModePaged_initialize(&test_context, &interface);
++
++    begin_operation_fail_on_call = 1;  /* the page-select call itself fails to start */
++    EXPECT_FALSE(DccServiceModePaged_write(&test_context, 1, 0x55));
++    EXPECT_EQ(begin_operation_count, (uint32_t)1);
++    /* No on_complete for a call that never started -- matches the address/register
++     * primitives, which also just return false here with no callback. */
++    EXPECT_EQ(complete_count, (uint32_t)0);
++
++    /* A following call must be accepted, not rejected by a stuck paged_state. */
++    begin_operation_fail_on_call = 0;
++    EXPECT_TRUE(DccServiceModePaged_write(&test_context, 1, 0x55));
++    EXPECT_EQ(begin_operation_count, (uint32_t)2);
++
++}
++
++// Same bug class, the OTHER begin_operation call in this state machine: the data-access step
++// (triggered from _on_page_select_complete once page-select finishes). Unlike the page-select
++// call above, this path already reset paged_state and fired on_complete(BUSY) correctly before
++// this fix -- Jim asked for the test either way, since nothing exercised the failure branch.
++TEST(DccServiceModePaged, write_data_access_begin_operation_fails_completes_busy) {
++
++    reset_mocks();
++    interface_dcc_service_mode_paged_t interface = make_interface();
++    DccServiceModePaged_initialize(&test_context, &interface);
++
++    DccServiceModePaged_write(&test_context, 1, 0x55);
++    ASSERT_NE(captured_callbacks[0], (dcc_service_mode_step_callback_t)NULL);
++
++    begin_operation_fail_on_call = 2;  /* the data-access call fails to start */
++    captured_callbacks[0](DCC_SERVICE_MODE_SUCCESS);  /* page-select completes, triggers data access */
++
++    EXPECT_EQ(begin_operation_count, (uint32_t)2);
++    EXPECT_EQ(complete_count, (uint32_t)1);
++    EXPECT_EQ(complete_result, DCC_SERVICE_MODE_BUSY);
++
++    /* A following call must be accepted, not rejected by a stuck paged_state. */
++    begin_operation_fail_on_call = 0;
++    EXPECT_TRUE(DccServiceModePaged_write(&test_context, 1, 0x55));
++    EXPECT_EQ(begin_operation_count, (uint32_t)3);
++
++}
++
+ TEST(DccServiceModePaged, write_busy_rejected) {
+ 
+     reset_mocks();
+diff --git a/src/dcc/dcc_service_mode_register_Test.cxx b/src/dcc/dcc_service_mode_register_Test.cxx
+index 2690b03..cc727a3 100644
+--- a/src/dcc/dcc_service_mode_register_Test.cxx
++++ b/src/dcc/dcc_service_mode_register_Test.cxx
+@@ -25,6 +25,7 @@ static dcc_packet_t last_begin_packet;
+ static dcc_service_mode_step_callback_t last_begin_callback;
+ static uint32_t begin_operation_count;
+ static bool begin_operation_return;
++static uint32_t begin_operation_fail_on_call;  /* 0 = disabled; N = the Nth call (1-based) returns false */
+ static bool common_idle_value;
+ 
+ static dcc_service_mode_result_t complete_result;
+@@ -47,6 +48,12 @@ static bool mock_begin_operation(const dcc_packet_t *packet,
+     last_recovery_count = recovery_count;
+     begin_operation_count++;
+ 
++    if (begin_operation_fail_on_call != 0 && begin_operation_count == begin_operation_fail_on_call) {
++
++        return false;
++
++    }
++
+     return begin_operation_return;
+ 
+ }
+@@ -71,6 +78,7 @@ static void reset_mocks(void) {
+     last_begin_callback = NULL;
+     begin_operation_count = 0;
+     begin_operation_return = true;
++    begin_operation_fail_on_call = 0;
+     last_is_write_operation = false;
+     last_command_repeat = 0;
+     last_recovery_count = 0;
+@@ -252,6 +260,50 @@ TEST(DccServiceModeRegister, write_busy_rejected) {
+ 
+ }
+ 
++// Jim Kueneman's review of upstream PR #2 (2026-09-23): confirmed this module already resets
++// register_state to IDLE on a failed preset/command start (unlike paged's equivalent, which did
++// not -- see dcc_service_mode_paged_Test.cxx). Untested either way; pins it down.
++TEST(DccServiceModeRegister, write_preset_begin_operation_fails_resets_to_idle) {
++
++    reset_mocks();
++    interface_dcc_service_mode_register_t interface = make_interface();
++    DccServiceModeRegister_initialize(&test_context, &interface);
++
++    begin_operation_fail_on_call = 1;  /* the page-preset call itself fails to start */
++    EXPECT_FALSE(DccServiceModeRegister_write(&test_context, 1, 0x55));
++    EXPECT_EQ(begin_operation_count, (uint32_t)1);
++    EXPECT_EQ(complete_count, (uint32_t)0);  /* no callback for a call that never started */
++
++    /* A following call must be accepted, not rejected by a stuck register_state. */
++    begin_operation_fail_on_call = 0;
++    EXPECT_TRUE(DccServiceModeRegister_write(&test_context, 1, 0x55));
++    EXPECT_EQ(begin_operation_count, (uint32_t)2);
++
++}
++
++TEST(DccServiceModeRegister, write_command_begin_operation_fails_completes_busy) {
++
++    reset_mocks();
++    interface_dcc_service_mode_register_t interface = make_interface();
++    DccServiceModeRegister_initialize(&test_context, &interface);
++
++    DccServiceModeRegister_write(&test_context, 1, 0x55);
++    ASSERT_NE(last_begin_callback, (dcc_service_mode_step_callback_t)NULL);
++
++    begin_operation_fail_on_call = 2;  /* the register command call fails to start */
++    last_begin_callback(DCC_SERVICE_MODE_SUCCESS);  /* preset completes, triggers the command */
++
++    EXPECT_EQ(begin_operation_count, (uint32_t)2);
++    EXPECT_EQ(complete_count, (uint32_t)1);
++    EXPECT_EQ(complete_result, DCC_SERVICE_MODE_BUSY);
++
++    /* A following call must be accepted, not rejected by a stuck register_state. */
++    begin_operation_fail_on_call = 0;
++    EXPECT_TRUE(DccServiceModeRegister_write(&test_context, 1, 0x55));
++    EXPECT_EQ(begin_operation_count, (uint32_t)3);
++
++}
++
+ TEST(DccServiceModeRegister, verify_register1_value_0x55) {
+ 
+     reset_mocks();
+-- 
+2.52.0.windows.1
+

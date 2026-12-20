@@ -1,0 +1,343 @@
+From db91dddf4ccc36037b903f24a6eee4cf1e507e2a Mon Sep 17 00:00:00 2001
+From: Bob <bocabobgamble@gmail.com>
+Date: Wed, 23 Sep 2026 12:57:52 -0400
+Subject: [PATCH 6/7] RailCom cutout: race-free two-stage address capture
+
+Jim Kueneman's review of this PR, commit 4: recording the address in
+on_packet_sent races the scheduler. on_packet_sent fires for a NEW packet
+the instant the PREVIOUS one's transmission ends -- the same moment this
+cutout begins -- and a main loop fast enough to dispatch that next packet
+before the cutout completes overwrites the recorded address before the
+cutout-complete wrapper reads it, mistagging the RailCom reply with the
+wrong loco.
+
+Replaced with the two-stage capture Jim described: _main_load_packet()
+records the address a packet is dispatched with (_loaded); once that same
+packet's transmission actually finishes, _main_on_packet_complete()
+promotes it to _completed. The scheduler cannot dispatch a new packet
+before that promotion happens (it will not call load_packet() again until
+the packet_complete_flag this same call sets has been consumed), and the
+cutout this triggers completes (~450 us) long before the next packet's own
+end bit could arrive (the 16-bit preamble alone is ~1.9 ms) -- so
+_completed cannot be touched again before the cutout that needs it has
+already read it. _main_on_packet_sent_wrapper() is gone; on_packet_sent
+goes back to being a plain pass-through to the application's own callback,
+since address tracking no longer uses it.
+
+New test: railcom_cutout_address_survives_a_packet_dispatched_during_the_cutout
+reproduces the race directly (dispatch address 5, let its cutout begin,
+dispatch address 7 into the now-idle encoder before completing that
+cutout, then finish the cutout and confirm the decoded datagram is tagged
+with 5) using the same minimal valid Channel 1 encoding
+dcc_railcom_command_station_Test.cxx's ch1_valid_2_bytes already uses.
+
+Compile-checked with arm-none-eabi-gcc -fsyntax-only -Wall -Wextra under
+all seven compile-gate configs, zero warnings. The new GoogleTest case was
+not executed (no g++/cmake on this Windows machine, same limitation as the
+rest of this series) -- reasoned through carefully against the scheduler's
+actual load/complete sequencing, not just asserted.
+
+Co-Authored-By: Claude Sonnet 5 <noreply@anthropic.com>
+---
+ src/dcc/dcc_config.c        | 141 +++++++++++++++++++++---------------
+ src/dcc/dcc_config_Test.cxx |  88 ++++++++++++++++++++++
+ 2 files changed, 170 insertions(+), 59 deletions(-)
+
+diff --git a/src/dcc/dcc_config.c b/src/dcc/dcc_config.c
+index 61fc719..6bf4d34 100644
+--- a/src/dcc/dcc_config.c
++++ b/src/dcc/dcc_config.c
+@@ -298,6 +298,53 @@ static void _on_packet_received_dispatch(const uint8_t *data, uint8_t byte_count
+ 
+ #ifdef DCC_COMPILE_COMMAND_STATION
+ 
++#if defined(DCC_COMPILE_RAILCOM)
++/* =========================================================================
++ * RailCom address tracking: which DCC address a cutout's decoded bytes
++ * should be tagged with. Declared here, ahead of the wrapper functions
++ * below that populate it, because it is captured at packet-load/-complete
++ * time, not at cutout time -- see the RailCom cutout bridge comment further
++ * down for why two stages, not one.
++ * ========================================================================= */
++
++static dcc_address_t _main_railcom_loaded_address = 0;      /* set when a packet is handed to the encoder */
++static dcc_address_t _main_railcom_completed_address = 0;   /* promoted from _loaded once that packet's transmission finishes */
++
++    /* Short (1-127) and long/extended (0xC0-0xE7 + a second byte, S-9.2.1)
++     * address forms only -- covers real locomotive traffic, which is what
++     * RailCom POM/ADR replies are tagged against. Broadcast, accessory,
++     * idle, and reserved leading bytes fall through to 0 (untagged) --
++     * the address is only a label for decoded datagrams, not used for
++     * routing. Accessory RailCom replies therefore come back untagged;
++     * not handled here since nothing in this library decodes accessory
++     * RailCom today. */
++static dcc_address_t _decode_main_packet_address(const dcc_packet_t *packet) {
++
++    if (!packet || packet->byte_count == 0) {
++
++        return 0;
++
++    }
++
++    uint8_t b0 = packet->data[0];
++
++    if (b0 >= 0xC0 && b0 <= 0xE7 && packet->byte_count >= 2) {
++
++        return (dcc_address_t)(((b0 & 0x3F) << 8) | packet->data[1]);
++
++    }
++
++    if (b0 >= 1 && b0 <= 127) {
++
++        return (dcc_address_t)b0;
++
++    }
++
++    return 0;
++
++}
++#endif /* DCC_COMPILE_RAILCOM */
++
+ /* =========================================================================
+  * Main track wrapper functions
+  *
+@@ -307,12 +354,26 @@ static void _on_packet_received_dispatch(const uint8_t *data, uint8_t byte_count
+ 
+ static void _main_on_packet_complete(void) {
+ 
++#if defined(DCC_COMPILE_RAILCOM)
++    /* The just-finished packet's address is frozen here, before the cutout
++     * it triggers can complete and before the next packet can possibly be
++     * loaded (DccScheduler_run() will not call load_packet() again until
++     * the packet_complete_flag this sets has been consumed) -- see the
++     * RailCom cutout bridge comment below for why this two-stage capture
++     * replaces recording the address in on_packet_sent. */
++    _main_railcom_completed_address = _main_railcom_loaded_address;
++#endif
++
+     DccScheduler_on_packet_complete(&_main_scheduler_context);
+ 
+ }
+ 
+ static void _main_load_packet(const dcc_packet_t *packet) {
+ 
++#if defined(DCC_COMPILE_RAILCOM)
++    _main_railcom_loaded_address = _decode_main_packet_address(packet);
++#endif
++
+     DccBitEncoder_load_packet(&_main_encoder_context, packet);
+ 
+ }
+@@ -500,58 +561,25 @@ static void _shared_timer_release(void) {
+  * an earlier cutout -- Channel 1 and Channel 2 datagrams then show up
+  * intermittently mislabeled.
+  *
+- * The address to tag with is remembered from the most recently sent packet
+- * (_main_railcom_pending_address). Nothing overwrites it before the cutout
+- * completes, because the next packet cannot go out until this cutout has
+- * finished.
++ * The address to tag with is _main_railcom_completed_address (declared
++ * above, ahead of _main_load_packet()/_main_on_packet_complete() which
++ * populate it) -- captured in two stages, not read directly from whatever
++ * packet was most recently sent. A single-stage capture (recording the
++ * address when a packet is dispatched, in on_packet_sent) races the
++ * scheduler: on_packet_sent and load_packet fire back to back for a NEW
++ * packet as soon as the PREVIOUS one's transmission ends, which is also the
++ * moment this cutout begins -- a fast enough main loop can dispatch that
++ * next packet, and overwrite the recorded address, before this cutout
++ * completes and reads it, mistagging the reply. The two-stage version does
++ * not have that race: _main_load_packet() records the address a packet is
++ * dispatched with (_loaded), and _main_on_packet_complete() promotes it to
++ * _completed once that same packet's transmission actually finishes --
++ * which is also the earliest point the scheduler will dispatch a new one,
++ * so _completed cannot change again until well after this cutout (~450 us)
++ * has read it and the next packet's own end bit arrives (comfortably longer
++ * -- the 16-bit preamble alone is ~1.9 ms).
+  * ========================================================================= */
+ 
+-static dcc_address_t _main_railcom_pending_address = 0;
+-
+-    /* Short (1-127) and long/extended (0xC0-0xE7 + a second byte, S-9.2.1)
+-     * address forms only -- covers real locomotive traffic, which is what
+-     * RailCom POM/ADR replies are tagged against. Broadcast, accessory,
+-     * idle, and reserved leading bytes fall through to 0 (untagged) --
+-     * the address is only a label for decoded datagrams, not used for
+-     * routing. */
+-static dcc_address_t _decode_main_packet_address(const dcc_packet_t *packet) {
+-
+-    if (!packet || packet->byte_count == 0) {
+-
+-        return 0;
+-
+-    }
+-
+-    uint8_t b0 = packet->data[0];
+-
+-    if (b0 >= 0xC0 && b0 <= 0xE7 && packet->byte_count >= 2) {
+-
+-        return (dcc_address_t)(((b0 & 0x3F) << 8) | packet->data[1]);
+-
+-    }
+-
+-    if (b0 >= 1 && b0 <= 127) {
+-
+-        return (dcc_address_t)b0;
+-
+-    }
+-
+-    return 0;
+-
+-}
+-
+-static void _main_on_packet_sent_wrapper(const dcc_packet_t *packet) {
+-
+-    _main_railcom_pending_address = _decode_main_packet_address(packet);
+-
+-    if (_configuration_pointer && _configuration_pointer->on_packet_sent) {
+-
+-        _configuration_pointer->on_packet_sent(packet);
+-
+-    }
+-
+-}
+-
+ static void _railcom_cutout_begin_wrapper(void) {
+ 
+     DccRailcomCutout_begin(&_railcom_cutout_context);
+@@ -560,7 +588,7 @@ static void _railcom_cutout_begin_wrapper(void) {
+ 
+ static void _railcom_cutout_complete_wrapper(void) {
+ 
+-    DccRailcomCommandStation_begin_cutout(&_main_railcom_context, _main_railcom_pending_address);
++    DccRailcomCommandStation_begin_cutout(&_main_railcom_context, _main_railcom_completed_address);
+ 
+ }
+ #endif /* DCC_COMPILE_RAILCOM */
+@@ -725,15 +753,10 @@ void DccConfig_initialize(const dcc_config_t *config) {
+     _main_scheduler_interface.load_packet = &_main_load_packet;
+     _main_scheduler_interface.is_encoder_idle = &_main_is_encoder_idle;
+     _main_scheduler_interface.build_idle_packet = &DccApplicationCommandStationPacket_load_idle;
+-#if defined(DCC_COMPILE_RAILCOM)
+-    /* Routes through the address-tracking wrapper above (still forwards to
+-     * config->on_packet_sent itself) instead of assigning it directly --
+-     * needed so the cutout-complete hook knows which address to tag decoded
+-     * bytes with. See the RailCom cutout bridge comment above. */
+-    _main_scheduler_interface.on_packet_sent = &_main_on_packet_sent_wrapper;
+-#else
++    /* RailCom address tracking (when compiled in) happens in _main_load_packet()/
++     * _main_on_packet_complete() above, not here -- on_packet_sent stays a plain
++     * pass-through to the application's own callback either way. */
+     _main_scheduler_interface.on_packet_sent = config->on_packet_sent;
+-#endif
+ 
+     DccScheduler_initialize(&_main_scheduler_context, &_main_scheduler_interface);
+ 
+diff --git a/src/dcc/dcc_config_Test.cxx b/src/dcc/dcc_config_Test.cxx
+index e80debd..d02dcea 100644
+--- a/src/dcc/dcc_config_Test.cxx
++++ b/src/dcc/dcc_config_Test.cxx
+@@ -53,6 +53,29 @@ static void mock_uart_rx_enable(void) {}
+ static void mock_uart_rx_disable(void) {}
+ static bool mock_uart_read(uint8_t *byte) { (void)byte; return false; }
+ 
++// Dedicated to the address race-condition regression test below (PR #1 review,
++// commit 4). mock_uart_read above always returns false and is shared by every
++// other RailCom test in this file; this one serves a settable buffer instead,
++// wired in only by that one test (overridden on its own dcc_railcom_hw_t after
++// make_railcom_hw()), so it never changes what any other test sees.
++static uint8_t railcom_race_uart_buffer[16];
++static uint8_t railcom_race_uart_count = 0;
++static uint8_t railcom_race_uart_index = 0;
++static bool mock_uart_read_from_buffer(uint8_t *byte) {
++    if (railcom_race_uart_index >= railcom_race_uart_count) return false;
++    *byte = railcom_race_uart_buffer[railcom_race_uart_index];
++    railcom_race_uart_index++;
++    return true;
++}
++
++static uint16_t railcom_race_result_address = 0xFFFF;
++static uint32_t railcom_race_result_count = 0;
++static void mock_railcom_datagram_result(uint16_t address, uint8_t channel, const dcc_railcom_datagram_t *datagram) {
++    (void)channel; (void)datagram;
++    railcom_race_result_address = address;
++    railcom_race_result_count++;
++}
++
+ static dcc_railcom_hw_t make_railcom_hw(void) {
+     dcc_railcom_hw_t rc;
+     memset(&rc, 0, sizeof(rc));
+@@ -628,6 +651,71 @@ TEST(DccConfig, railcom_cutout_full_cycle_via_isr) {
+     DccApplicationCommandStationMainTrack_power_off();
+ }
+ 
++TEST(DccConfig, railcom_cutout_address_survives_a_packet_dispatched_during_the_cutout) {
++    /* Jim Kueneman's PR #1 review, commit 4 (2026-09-23): the address a cutout's
++     * decoded bytes get tagged with used to be recorded in on_packet_sent, which
++     * fires for a NEW packet as soon as the PREVIOUS one's transmission ends --
++     * the same instant this cutout begins. A main loop fast enough to dispatch
++     * that next packet before the cutout completes overwrote the recorded
++     * address before the cutout-complete wrapper read it, mistagging the reply.
++     * Reproduces the race directly: dispatch address 5, let its cutout begin,
++     * dispatch address 7 into the now-idle encoder before completing that
++     * cutout, then finish the cutout and confirm the decoded datagram is
++     * tagged with 5, not 7. */
++
++    railcom_race_uart_count = 0;
++    railcom_race_uart_index = 0;
++    railcom_race_result_address = 0xFFFF;
++    railcom_race_result_count = 0;
++
++    dcc_config_t cfg = make_test_config();
++    dcc_railcom_hw_t rc = make_railcom_hw();
++    rc.uart_read = mock_uart_read_from_buffer;
++    rc.on_railcom_datagram_result = mock_railcom_datagram_result;
++    cfg.main_track.railcom = &rc;
++    cfg.railcom_timer_start = mock_railcom_timer_start;
++    cfg.railcom_timer_stop = mock_railcom_timer_stop;
++    DccConfig_initialize(&cfg);
++    DccApplicationCommandStationMainTrack_power_on();
++
++    /* Packet A: short address 5 -- its cutout is the one under test. */
++    dcc_packet_t pkt_a = make_idle_packet();
++    pkt_a.data[0] = 5;
++    DccApplicationCommandStationMainTrack_send_packet(&pkt_a, 5, DCC_TAG_SPEED, DCC_PRIORITY_SPEED);
++    DccConfig_run();
++    pump_main_track_until_idle(200);   /* transmits A fully; end bit arms the cutout */
++
++    /* Packet B: short address 7, dispatched into the encoder while A's cutout
++     * is still open -- exactly the race window Jim described. repeat_count 1
++     * (make_idle_packet()) deactivates A's slot after one send, so this is
++     * the next one-shot the scheduler picks up, not a re-send of A. */
++    dcc_packet_t pkt_b = make_idle_packet();
++    pkt_b.data[0] = 7;
++    DccApplicationCommandStationMainTrack_send_packet(&pkt_b, 7, DCC_TAG_SPEED, DCC_PRIORITY_SPEED);
++    DccConfig_run();
++
++    /* A minimal valid Channel 1 datagram -- same encoding
++     * dcc_railcom_command_station_Test.cxx's ch1_valid_2_bytes uses -- so the
++     * decode path actually produces a result to check the address on. */
++    railcom_race_uart_buffer[0] = 0xAC;
++    railcom_race_uart_buffer[1] = 0xAA;
++    railcom_race_uart_count = 2;
++    railcom_race_uart_index = 0;
++
++    DccConfig_railcom_oneshot_timer_isr();  /* DELAY -> SETTLING */
++    DccConfig_railcom_oneshot_timer_isr();  /* SETTLING -> CH1 */
++    DccConfig_railcom_oneshot_timer_isr();  /* CH1 -> GAP */
++    DccConfig_railcom_oneshot_timer_isr();  /* GAP -> CH2 */
++    DccConfig_railcom_oneshot_timer_isr();  /* CH2 -> IDLE, begin_cutout(address) fires */
++
++    DccConfig_run();   /* on_railcom_datagram_result fires from here, not the ISR */
++
++    EXPECT_EQ(railcom_race_result_count, (uint32_t)1);
++    EXPECT_EQ(railcom_race_result_address, (uint16_t)5);
++
++    DccApplicationCommandStationMainTrack_power_off();
++}
++
+ TEST(DccConfig, railcom_cutout_zero_config_uses_spec_defaults) {
+     /* Leaving the five timing fields at 0 in the config must make
+      * dcc_config.c substitute the dcc_defines spec defaults. The first
+-- 
+2.52.0.windows.1
+

@@ -1,0 +1,470 @@
+From 1d9100f26379d1580d9c3e5eede12a14b871dbe8 Mon Sep 17 00:00:00 2001
+From: Bob <bocabobgamble@gmail.com>
+Date: Sat, 19 Sep 2026 11:49:58 -0400
+Subject: [PATCH 1/7] RailCom: use the S-9.3.2 Table 2 4/8 code words
+
+The 4/8 encode and decode tables in dcc_railcom_utilities.c are not the
+code words defined by NMRA S-9.3.2 Table 2 / RCN-217 section 2.5: 16 of
+the 64 encode entries are not even four-ones/four-zeros words (0xAB, 0xD3,
+0xB3, ...) and 63 of the 64 differ from the standard. Decoding what a real
+decoder sends therefore gives wrong values, or nothing: a CV1 reply of 3
+decoded as 19, the ADR1/ADR2 address datagrams (id 1 data 0x00 / id 2 data
+0x03) decoded as id 0 and id 3 with different data, and a correct reply for
+CV9 = 40 (code words 0xAC 0xE2) was rejected because 0xE2 is not in the
+table. The decoder-role encode path uses the same table, so a decoder built
+from this library also transmits non-standard code words.
+
+Replace both tables with the standard values. The three reserved four-ones
+words (0xE1, 0xC3, 0x87) stay invalid; ACK (0xF0 / 0x0F) and NACK (0x3C)
+are unchanged.
+
+Checked against S-9.3.2 Table 2 and RCN-217 section 2.5 (the two agree; all
+64 values compared), and on hardware: an ESU decoder at address 3 answering
+POM verifies now reads back CV9 = 40 (AC E2), CV5 = 255 (A5 33) and CV6 =
+88 (AA 65), exactly as LokProgrammer reports them, and the Channel 1
+address datagrams decode to ADR1 0x00 / ADR2 0x03.
+
+The existing unit tests encoded the old values (0x01 -> 0xAB, 0x3F -> 0xC4
+and the raw byte arrays in dcc_railcom_command_station_Test.cxx), so they
+are updated mechanically to the same 6-bit values with the standard code
+words. New tests compare the encoder with the full spec table, check that
+every code word has four ones, and check that the reserved words decode as
+invalid. The test suite could not be run in the environment this was
+prepared in (the build is Linux/macOS only): the edited tests were
+syntax-checked and their expected values computed independently from the
+spec table.
+
+Co-Authored-By: Claude Sonnet 5 <noreply@anthropic.com>
+---
+ src/dcc/dcc_railcom_command_station_Test.cxx | 38 ++++-----
+ src/dcc/dcc_railcom_utilities.c              | 79 +++++++++--------
+ src/dcc/dcc_railcom_utilities_Test.cxx       | 89 +++++++++++++++++---
+ 3 files changed, 138 insertions(+), 68 deletions(-)
+
+diff --git a/src/dcc/dcc_railcom_command_station_Test.cxx b/src/dcc/dcc_railcom_command_station_Test.cxx
+index 473294e..6ea0e9d 100644
+--- a/src/dcc/dcc_railcom_command_station_Test.cxx
++++ b/src/dcc/dcc_railcom_command_station_Test.cxx
+@@ -133,7 +133,7 @@ TEST(DccRailcomCommandStation, ch1_valid_2_bytes) {
+     /* data[0] = 0x001 & 0xFF = 0x01 */
+     uint8_t raw[2];
+     raw[0] = 0xAC;  /* decodes to 0x00 */
+-    raw[1] = 0xAB;  /* decodes to 0x01 */
++    raw[1] = 0xAA;  /* decodes to 0x01 */
+ 
+     load_uart_bytes(raw, 2);
+     DccRailcomCommandStation_begin_cutout(&test_context,42);
+@@ -158,7 +158,7 @@ TEST(DccRailcomCommandStation, ch1_invalid_byte_skipped) {
+     /* First byte invalid */
+     uint8_t raw[2];
+     raw[0] = 0x00;  /* invalid */
+-    raw[1] = 0xAB;  /* valid */
++    raw[1] = 0xAA;  /* valid */
+ 
+     load_uart_bytes(raw, 2);
+     DccRailcomCommandStation_begin_cutout(&test_context,10);
+@@ -184,11 +184,11 @@ TEST(DccRailcomCommandStation, ch2_valid_4_bytes) {
+     /* 2 CH1 bytes + 4 CH2 bytes */
+     uint8_t raw[6];
+     raw[0] = 0xAC;  /* CH1 byte 0: decodes to 0x00 */
+-    raw[1] = 0xAB;  /* CH1 byte 1: decodes to 0x01 */
+-    raw[2] = 0xD3;  /* CH2 byte 0: decodes to 0x02 */
+-    raw[3] = 0xA3;  /* CH2 byte 1: decodes to 0x03 */
+-    raw[4] = 0xC5;  /* CH2 byte 2: decodes to 0x04 */
+-    raw[5] = 0xCA;  /* CH2 byte 3: decodes to 0x05 */
++    raw[1] = 0xAA;  /* CH1 byte 1: decodes to 0x01 */
++    raw[2] = 0xA9;  /* CH2 byte 0: decodes to 0x02 */
++    raw[3] = 0xA5;  /* CH2 byte 1: decodes to 0x03 */
++    raw[4] = 0xA3;  /* CH2 byte 2: decodes to 0x04 */
++    raw[5] = 0xA6;  /* CH2 byte 3: decodes to 0x05 */
+ 
+     load_uart_bytes(raw, 6);
+     DccRailcomCommandStation_begin_cutout(&test_context,100);
+@@ -208,9 +208,9 @@ TEST(DccRailcomCommandStation, ch2_valid_2_bytes_minimum) {
+     /* 2 CH1 bytes + 2 CH2 bytes (minimum for valid CH2) */
+     uint8_t raw[4];
+     raw[0] = 0xAC;  /* CH1: decodes to 0x00 */
+-    raw[1] = 0xAB;  /* CH1: decodes to 0x01 */
+-    raw[2] = 0xD3;  /* CH2: decodes to 0x02 */
+-    raw[3] = 0xA3;  /* CH2: decodes to 0x03 */
++    raw[1] = 0xAA;  /* CH1: decodes to 0x01 */
++    raw[2] = 0xA9;  /* CH2: decodes to 0x02 */
++    raw[3] = 0xA5;  /* CH2: decodes to 0x03 */
+ 
+     load_uart_bytes(raw, 4);
+     DccRailcomCommandStation_begin_cutout(&test_context,200);
+@@ -238,7 +238,7 @@ TEST(DccRailcomCommandStation, read_returns_buffered_datagram) {
+     /* Send 2 CH1 bytes */
+     uint8_t raw[2];
+     raw[0] = 0xAC;
+-    raw[1] = 0xAB;
++    raw[1] = 0xAA;
+ 
+     load_uart_bytes(raw, 2);
+     DccRailcomCommandStation_begin_cutout(&test_context,42);
+@@ -277,7 +277,7 @@ TEST(DccRailcomCommandStation, run_without_cutout_does_nothing) {
+     DccRailcomCommandStation_initialize(&test_context, &interface);
+ 
+     /* Load bytes but don't begin cutout */
+-    uint8_t raw[2] = {0xAC, 0xAB};
++    uint8_t raw[2] = {0xAC, 0xAA};
+     load_uart_bytes(raw, 2);
+ 
+     DccRailcomCommandStation_run(&test_context);
+@@ -329,7 +329,7 @@ TEST(DccRailcomCommandStation, cutout_address_tagged_correctly) {
+     interface_dcc_railcom_command_station_t interface = make_interface();
+     DccRailcomCommandStation_initialize(&test_context, &interface);
+ 
+-    uint8_t raw[2] = {0xAC, 0xAB};
++    uint8_t raw[2] = {0xAC, 0xAA};
+     load_uart_bytes(raw, 2);
+ 
+     DccRailcomCommandStation_begin_cutout(&test_context,9999);
+@@ -370,7 +370,7 @@ TEST(DccRailcomCommandStation, three_bytes_ch1_only) {
+     interface_dcc_railcom_command_station_t interface = make_interface();
+     DccRailcomCommandStation_initialize(&test_context, &interface);
+ 
+-    uint8_t raw[3] = {0xAC, 0xAB, 0xD3};
++    uint8_t raw[3] = {0xAC, 0xAA, 0xA9};
+     load_uart_bytes(raw, 3);
+ 
+     DccRailcomCommandStation_begin_cutout(&test_context,1);
+@@ -408,7 +408,7 @@ TEST(DccRailcomCommandStation, buffer_overflow_drops_oldest) {
+     DccRailcomCommandStation_initialize(&test_context, &interface);
+ 
+     /* Push 5 datagrams into depth-4 buffer — oldest should be dropped */
+-    uint8_t second_bytes[5] = {0xAB, 0xD3, 0xA3, 0xC5, 0xCA};
++    uint8_t second_bytes[5] = {0xAA, 0xA9, 0xA5, 0xA3, 0xA6};
+     uint8_t expected_data[4] = {0x02, 0x03, 0x04, 0x05};
+     uint8_t cutout_index;
+     uint8_t read_index;
+@@ -473,7 +473,7 @@ TEST(DccRailcomCommandStation, ch2_invalid_byte_stops_decode) {
+     DccRailcomCommandStation_initialize(&test_context, &interface);
+ 
+     /* CH1 valid, CH2 first byte invalid */
+-    uint8_t raw[4] = {0xAC, 0xAB, 0x00, 0xA3};
++    uint8_t raw[4] = {0xAC, 0xAA, 0x00, 0xA5};
+     load_uart_bytes(raw, 4);
+ 
+     DccRailcomCommandStation_begin_cutout(&test_context,1);
+@@ -496,7 +496,7 @@ TEST(DccRailcomCommandStation, ch1_null_on_datagram_still_buffers) {
+     interface.on_datagram = NULL;
+     DccRailcomCommandStation_initialize(&test_context, &interface);
+ 
+-    uint8_t raw[2] = {0xAC, 0xAB};
++    uint8_t raw[2] = {0xAC, 0xAA};
+     load_uart_bytes(raw, 2);
+ 
+     DccRailcomCommandStation_begin_cutout(&test_context,1);
+@@ -518,7 +518,7 @@ TEST(DccRailcomCommandStation, ch2_null_on_datagram_still_buffers) {
+     interface.on_datagram = NULL;
+     DccRailcomCommandStation_initialize(&test_context, &interface);
+ 
+-    uint8_t raw[4] = {0xAC, 0xAB, 0xD3, 0xA3};
++    uint8_t raw[4] = {0xAC, 0xAA, 0xA9, 0xA5};
+     load_uart_bytes(raw, 4);
+ 
+     DccRailcomCommandStation_begin_cutout(&test_context,1);
+@@ -540,7 +540,7 @@ TEST(DccRailcomCommandStation, max_8_uart_bytes_hits_loop_limit) {
+     DccRailcomCommandStation_initialize(&test_context, &interface);
+ 
+     /* 2 CH1 + 6 CH2 = 8 bytes (max), loop exits via condition not break */
+-    uint8_t raw[8] = {0xAC, 0xAB, 0xD3, 0xA3, 0xC5, 0xCA, 0xB3, 0x95};
++    uint8_t raw[8] = {0xAC, 0xAA, 0xA9, 0xA5, 0xA3, 0xA6, 0x9A, 0x99};
+     load_uart_bytes(raw, 8);
+ 
+     DccRailcomCommandStation_begin_cutout(&test_context,1);
+diff --git a/src/dcc/dcc_railcom_utilities.c b/src/dcc/dcc_railcom_utilities.c
+index fed86dd..b6a5c06 100644
+--- a/src/dcc/dcc_railcom_utilities.c
++++ b/src/dcc/dcc_railcom_utilities.c
+@@ -42,24 +42,27 @@
+      *
+      * @details Each valid 8-bit codeword has exactly 4 ones and 4 zeros for DC
+      * balance. The inverse of _decode_table.
++     *
++     * Values are NMRA S-9.3.2 Table 2 / RCN-217 section 2.5. When editing,
++     * check against the spec table itself rather than against this file.
+      */
+ static const uint8_t _encode_table[64] = {
+     /* 0x00-0x07 */
+-    0xAC, 0xAB, 0xD3, 0xA3, 0xC5, 0xCA, 0x65, 0xB3,
++    0xAC, 0xAA, 0xA9, 0xA5, 0xA3, 0xA6, 0x9C, 0x9A,
+     /* 0x08-0x0F */
+-    0x95, 0xD5, 0xC9, 0xA9, 0xD6, 0x99, 0xA6, 0x96,
++    0x99, 0x95, 0x93, 0x96, 0x8E, 0x8D, 0x8B, 0xB1,
+     /* 0x10-0x17 */
+-    0x69, 0xE5, 0xC3, 0xA5, 0xB4, 0xAA, 0x55, 0x93,
++    0xB2, 0xB4, 0xB8, 0x74, 0x72, 0x6C, 0x6A, 0x69,
+     /* 0x18-0x1F */
+-    0x4E, 0x59, 0x49, 0x6A, 0x35, 0x36, 0x56, 0x66,
++    0x65, 0x63, 0x66, 0x5C, 0x5A, 0x59, 0x55, 0x53,
+     /* 0x20-0x27 */
+-    0x5A, 0xD9, 0xCC, 0x8D, 0xCB, 0x4D, 0x2E, 0xB5,
++    0x56, 0x4E, 0x4D, 0x4B, 0x47, 0x71, 0xE8, 0xE4,
+     /* 0x28-0x2F */
+-    0x8B, 0x71, 0xC6, 0x9A, 0x72, 0xB1, 0x6C, 0x53,
++    0xE2, 0xD1, 0xC9, 0xC5, 0xD8, 0xD4, 0xD2, 0xCA,
+     /* 0x30-0x37 */
+-    0x4B, 0xE3, 0x8E, 0xB2, 0xD4, 0x2D, 0x4A, 0x2C,
++    0xC6, 0xCC, 0x78, 0x17, 0x1B, 0x1D, 0x1E, 0x2E,
+     /* 0x38-0x3F */
+-    0x3A, 0x63, 0xE6, 0x9C, 0xB8, 0xB6, 0xD2, 0xC4
++    0x36, 0x3A, 0x27, 0x2B, 0x2D, 0x35, 0x39, 0x33
+ };
+ 
+ uint8_t DccRailcomUtilities_encode_byte(uint8_t value) {
+@@ -121,7 +124,8 @@ uint8_t DccRailcomUtilities_encode_ch2(const dcc_railcom_response_t *response, u
+      * @brief 4/8 decode table: maps an 8-bit codeword to its 6-bit value or token.
+      *
+      * @details 0xFF = invalid, 0xFE = ACK, 0xFD = NACK (2026 draft S-9.3.2). The
+-     * inverse of _encode_table.
++     * inverse of _encode_table; the three reserved four-ones words (0xE1,
++     * 0xC3, 0x87) decode as invalid.
+      */
+ static const uint8_t _decode_table[256] = {
+     /* 0x00-0x0F */
+@@ -129,49 +133,52 @@ static const uint8_t _decode_table[256] = {
+     0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+     0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE,
+     /* 0x10-0x1F */
+-    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+-    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
++    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x33,
++    0xFF, 0xFF, 0xFF, 0x34, 0xFF, 0x35, 0x36, 0xFF,
+     /* 0x20-0x2F */
+-    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+-    0xFF, 0xFF, 0xFF, 0xFF, 0x37, 0x35, 0x26, 0xFF,
++    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x3A,
++    0xFF, 0xFF, 0xFF, 0x3B, 0xFF, 0x3C, 0x37, 0xFF,
+     /* 0x30-0x3F */
+     /* 0x3C is the NACK special code word (2026 draft S-9.3.2) */
+-    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x1C, 0x1D, 0xFF,
+-    0xFF, 0xFF, 0x38, 0xFF, 0xFD, 0xFF, 0xFF, 0xFF,
++    0xFF, 0xFF, 0xFF, 0x3F, 0xFF, 0x3D, 0x38, 0xFF,
++    0xFF, 0x3E, 0x39, 0xFF, 0xFD, 0xFF, 0xFF, 0xFF,
+     /* 0x40-0x4F */
+-    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+-    0xFF, 0x1A, 0x36, 0x30, 0xFF, 0x25, 0x18, 0xFF,
++    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x24,
++    0xFF, 0xFF, 0xFF, 0x23, 0xFF, 0x22, 0x21, 0xFF,
+     /* 0x50-0x5F */
+-    0xFF, 0xFF, 0xFF, 0x2F, 0xFF, 0x16, 0x1E, 0xFF,
+-    0xFF, 0x19, 0x20, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
++    0xFF, 0xFF, 0xFF, 0x1F, 0xFF, 0x1E, 0x20, 0xFF,
++    0xFF, 0x1D, 0x1C, 0xFF, 0x1B, 0xFF, 0xFF, 0xFF,
+     /* 0x60-0x6F */
+-    0xFF, 0xFF, 0xFF, 0x39, 0xFF, 0x06, 0x1F, 0xFF,
+-    0xFF, 0x10, 0x1B, 0xFF, 0x2E, 0xFF, 0xFF, 0xFF,
++    0xFF, 0xFF, 0xFF, 0x19, 0xFF, 0x18, 0x1A, 0xFF,
++    0xFF, 0x17, 0x16, 0xFF, 0x15, 0xFF, 0xFF, 0xFF,
+     /* 0x70-0x7F */
+-    0xFF, 0x29, 0x2C, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+-    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
++    0xFF, 0x25, 0x14, 0xFF, 0x13, 0xFF, 0xFF, 0xFF,
++    0x32, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+     /* 0x80-0x8F */
+     0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+-    0xFF, 0xFF, 0xFF, 0x28, 0xFF, 0x23, 0x32, 0xFF,
++    0xFF, 0xFF, 0xFF, 0x0E, 0xFF, 0x0D, 0x0C, 0xFF,
+     /* 0x90-0x9F */
+-    0xFF, 0xFF, 0xFF, 0x17, 0xFF, 0x08, 0x0F, 0xFF,
+-    0xFF, 0x0D, 0x2B, 0xFF, 0x3B, 0xFF, 0xFF, 0xFF,
++    0xFF, 0xFF, 0xFF, 0x0A, 0xFF, 0x09, 0x0B, 0xFF,
++    0xFF, 0x08, 0x07, 0xFF, 0x06, 0xFF, 0xFF, 0xFF,
+     /* 0xA0-0xAF */
+-    0xFF, 0xFF, 0xFF, 0x03, 0xFF, 0x13, 0x0E, 0xFF,
+-    0xFF, 0x0B, 0x15, 0x01, 0x00, 0xFF, 0xFF, 0xFF,
++    0xFF, 0xFF, 0xFF, 0x04, 0xFF, 0x03, 0x05, 0xFF,
++    0xFF, 0x02, 0x01, 0xFF, 0x00, 0xFF, 0xFF, 0xFF,
+     /* 0xB0-0xBF */
+-    0xFF, 0x2D, 0x33, 0x07, 0x14, 0x27, 0x3D, 0xFF,
+-    0x3C, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
++    0xFF, 0x0F, 0x10, 0xFF, 0x11, 0xFF, 0xFF, 0xFF,
++    0x12, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+     /* 0xC0-0xCF */
+-    0xFF, 0xFF, 0xFF, 0x12, 0x3F, 0x04, 0x2A, 0xFF,
+-    0xFF, 0x0A, 0x05, 0x24, 0x22, 0xFF, 0xFF, 0xFF,
++    /* 0xC3 is reserved in S-9.3.2 Table 2 -> invalid */
++    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x2B, 0x30, 0xFF,
++    0xFF, 0x2A, 0x2F, 0xFF, 0x31, 0xFF, 0xFF, 0xFF,
+     /* 0xD0-0xDF */
+-    0xFF, 0xFF, 0x3E, 0x02, 0x34, 0x09, 0x0C, 0xFF,
+-    0xFF, 0x21, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
++    0xFF, 0x29, 0x2E, 0xFF, 0x2D, 0xFF, 0xFF, 0xFF,
++    0x2C, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+     /* 0xE0-0xEF */
+-    0xFF, 0xFF, 0xFF, 0x31, 0xFF, 0x11, 0x3A, 0xFF,
+-    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
++    /* 0xE1 is reserved in S-9.3.2 Table 2 -> invalid */
++    0xFF, 0xFF, 0x28, 0xFF, 0x27, 0xFF, 0xFF, 0xFF,
++    0x26, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+     /* 0xF0-0xFF */
++    /* 0xF0 is the primary ACK special code word (S-9.3.2 Table 2) */
+     0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+     0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
+ };
+diff --git a/src/dcc/dcc_railcom_utilities_Test.cxx b/src/dcc/dcc_railcom_utilities_Test.cxx
+index 36e04cb..01f0a20 100644
+--- a/src/dcc/dcc_railcom_utilities_Test.cxx
++++ b/src/dcc/dcc_railcom_utilities_Test.cxx
+@@ -24,13 +24,13 @@ TEST(DccRailcomUtilities, encode_byte_value_0x00) {
+ 
+ TEST(DccRailcomUtilities, encode_byte_value_0x01) {
+ 
+-    EXPECT_EQ(DccRailcomUtilities_encode_byte(0x01), (uint8_t)0xAB);
++    EXPECT_EQ(DccRailcomUtilities_encode_byte(0x01), (uint8_t)0xAA);
+ 
+ }
+ 
+ TEST(DccRailcomUtilities, encode_byte_value_0x3F) {
+ 
+-    EXPECT_EQ(DccRailcomUtilities_encode_byte(0x3F), (uint8_t)0xC4);
++    EXPECT_EQ(DccRailcomUtilities_encode_byte(0x3F), (uint8_t)0x33);
+ 
+ }
+ 
+@@ -49,11 +49,11 @@ TEST(DccRailcomUtilities, encode_ch1_basic) {
+ 
+     uint8_t out[DCC_RAILCOM_CH1_MAX_BYTES];
+ 
+-    /* combined 0x001 -> high six bits 0x00 (0xAC), low six bits 0x01 (0xAB) */
++    /* combined 0x001 -> high six bits 0x00 (0xAC), low six bits 0x01 (0xAA) */
+     DccRailcomUtilities_encode_ch1(0, 0x01, out);
+ 
+     EXPECT_EQ(out[0], (uint8_t)0xAC);
+-    EXPECT_EQ(out[1], (uint8_t)0xAB);
++    EXPECT_EQ(out[1], (uint8_t)0xAA);
+ 
+ }
+ 
+@@ -69,7 +69,7 @@ TEST(DccRailcomUtilities, encode_ch2_single_byte) {
+ 
+     EXPECT_EQ(DccRailcomUtilities_encode_ch2(&response, out), (uint8_t)2);
+     EXPECT_EQ(out[0], (uint8_t)0xAC);
+-    EXPECT_EQ(out[1], (uint8_t)0xAB);
++    EXPECT_EQ(out[1], (uint8_t)0xAA);
+ 
+ }
+ 
+@@ -145,15 +145,15 @@ TEST(DccRailcomUtilities, decode_byte_value_0x00_codeword_0xAC) {
+ 
+ }
+ 
+-TEST(DccRailcomUtilities, decode_byte_value_0x01_codeword_0xAB) {
++TEST(DccRailcomUtilities, decode_byte_value_0x01_codeword_0xAA) {
+ 
+-    EXPECT_EQ(DccRailcomUtilities_decode_byte(0xAB), (uint8_t)0x01);
++    EXPECT_EQ(DccRailcomUtilities_decode_byte(0xAA), (uint8_t)0x01);
+ 
+ }
+ 
+-TEST(DccRailcomUtilities, decode_byte_value_0x3F_codeword_0xC4) {
++TEST(DccRailcomUtilities, decode_byte_value_0x3F_codeword_0x33) {
+ 
+-    EXPECT_EQ(DccRailcomUtilities_decode_byte(0xC4), (uint8_t)0x3F);
++    EXPECT_EQ(DccRailcomUtilities_decode_byte(0x33), (uint8_t)0x3F);
+ 
+ }
+ 
+@@ -165,8 +165,8 @@ TEST(DccRailcomUtilities, decode_ch1_basic) {
+ 
+     dcc_railcom_datagram_t datagram;
+ 
+-    /* 0xAC->0x00, 0xAB->0x01 -> combined 0x001 -> id 0, data[0] 0x01 */
+-    EXPECT_TRUE(DccRailcomUtilities_decode_ch1(0xAC, 0xAB, &datagram));
++    /* 0xAC->0x00, 0xAA->0x01 -> combined 0x001 -> id 0, data[0] 0x01 */
++    EXPECT_TRUE(DccRailcomUtilities_decode_ch1(0xAC, 0xAA, &datagram));
+     EXPECT_EQ(datagram.datagram_id, (uint8_t)0);
+     EXPECT_EQ(datagram.data[0], (uint8_t)0x01);
+     EXPECT_EQ(datagram.count, (uint8_t)1);
+@@ -179,14 +179,14 @@ TEST(DccRailcomUtilities, decode_ch1_invalid_codeword) {
+     dcc_railcom_datagram_t datagram;
+ 
+     /* 0x00 is not a valid codeword */
+-    EXPECT_FALSE(DccRailcomUtilities_decode_ch1(0x00, 0xAB, &datagram));
++    EXPECT_FALSE(DccRailcomUtilities_decode_ch1(0x00, 0xAA, &datagram));
+ 
+ }
+ 
+ TEST(DccRailcomUtilities, decode_ch2_multi_byte) {
+ 
+     dcc_railcom_datagram_t datagram;
+-    uint8_t raw[] = { 0xAC, 0xAB, 0xAC, 0xC4 };   /* 0x00, 0x01, 0x00, 0x3F */
++    uint8_t raw[] = { 0xAC, 0xAA, 0xAC, 0x33 };   /* 0x00, 0x01, 0x00, 0x3F */
+ 
+     EXPECT_TRUE(DccRailcomUtilities_decode_ch2(raw, 4, &datagram));
+     EXPECT_EQ(datagram.datagram_id, (uint8_t)0);
+@@ -215,6 +215,69 @@ TEST(DccRailcomUtilities, decode_ch2_invalid_byte) {
+ 
+ }
+ 
++// ============================================================================
++// Encode table matches NMRA S-9.3.2 Table 2
++// ============================================================================
++
++/* The 64 six-bit values -> 4/8 code words, transcribed from NMRA S-9.3.2
++ * Table 2 (RCN-217 section 2.5 lists the same values). */
++static const uint8_t k_spec_encode_table[64] = {
++    0xAC, 0xAA, 0xA9, 0xA5, 0xA3, 0xA6, 0x9C, 0x9A,
++    0x99, 0x95, 0x93, 0x96, 0x8E, 0x8D, 0x8B, 0xB1,
++    0xB2, 0xB4, 0xB8, 0x74, 0x72, 0x6C, 0x6A, 0x69,
++    0x65, 0x63, 0x66, 0x5C, 0x5A, 0x59, 0x55, 0x53,
++    0x56, 0x4E, 0x4D, 0x4B, 0x47, 0x71, 0xE8, 0xE4,
++    0xE2, 0xD1, 0xC9, 0xC5, 0xD8, 0xD4, 0xD2, 0xCA,
++    0xC6, 0xCC, 0x78, 0x17, 0x1B, 0x1D, 0x1E, 0x2E,
++    0x36, 0x3A, 0x27, 0x2B, 0x2D, 0x35, 0x39, 0x33
++};
++
++// @compliance DCC-S9.3.2-DEC-008
++TEST(DccRailcomUtilities, encode_byte_matches_spec_table) {
++
++    uint8_t value;
++
++    for (value = 0; value < 64; value++) {
++
++        EXPECT_EQ(DccRailcomUtilities_encode_byte(value), k_spec_encode_table[value])
++            << "Wrong code word for value " << (int)value;
++
++    }
++
++}
++
++TEST(DccRailcomUtilities, encode_byte_codewords_have_four_ones) {
++
++    uint8_t value;
++
++    for (value = 0; value < 64; value++) {
++
++        uint8_t codeword = DccRailcomUtilities_encode_byte(value);
++        int ones = 0;
++        int bit;
++
++        for (bit = 0; bit < 8; bit++) {
++
++            ones += (codeword >> bit) & 1;
++
++        }
++
++        EXPECT_EQ(ones, 4) << "Code word for value " << (int)value << " is not 4-of-8";
++
++    }
++
++}
++
++// @compliance DCC-S9.3.2-CS-010
++TEST(DccRailcomUtilities, decode_byte_reserved_codewords_invalid) {
++
++    /* S-9.3.2 Table 2 reserves these three four-ones words */
++    EXPECT_EQ(DccRailcomUtilities_decode_byte(0xE1), DCC_RAILCOM_DECODE_INVALID);
++    EXPECT_EQ(DccRailcomUtilities_decode_byte(0xC3), DCC_RAILCOM_DECODE_INVALID);
++    EXPECT_EQ(DccRailcomUtilities_decode_byte(0x87), DCC_RAILCOM_DECODE_INVALID);
++
++}
++
+ // ============================================================================
+ // Encode/decode round-trip: the encode table is the inverse of the decode table
+ // ============================================================================
+-- 
+2.52.0.windows.1
+

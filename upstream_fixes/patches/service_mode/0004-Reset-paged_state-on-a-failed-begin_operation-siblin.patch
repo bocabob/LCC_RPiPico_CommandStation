@@ -1,0 +1,60 @@
+From 40300141b0ed59e9f8f45954cd887b2849bc8e9d Mon Sep 17 00:00:00 2001
+From: Bob <bocabobgamble@gmail.com>
+Date: Wed, 23 Sep 2026 13:23:24 -0400
+Subject: [PATCH 4/7] Reset paged_state on a failed begin_operation (sibling to
+ this PR's fix)
+
+Jim Kueneman's review of this PR: DccServiceModePaged_write()/_verify()
+returned begin_operation()'s result directly without resetting paged_state
+on a failed start, leaving it stuck in PAGE_SELECT forever -- every later
+paged call rejected, the exact silent-hang class this PR otherwise fixes.
+The address and register primitives already reset on this path
+(_begin_with_preset()'s own guard); paged's two entry points were missed.
+
+Same fix, both entry points: reset to PAGED_STATE_IDLE before returning
+false when begin_operation() fails to start the page-select step.
+
+Co-Authored-By: Claude Sonnet 5 <noreply@anthropic.com>
+---
+ src/dcc/dcc_service_mode_paged.c | 18 ++++++++++++++++--
+ 1 file changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/src/dcc/dcc_service_mode_paged.c b/src/dcc/dcc_service_mode_paged.c
+index 7d3fa96..f6d1ff2 100644
+--- a/src/dcc/dcc_service_mode_paged.c
++++ b/src/dcc/dcc_service_mode_paged.c
+@@ -177,7 +177,14 @@ bool DccServiceModePaged_write(dcc_service_mode_paged_context_t *context, uint16
+     _active_context = context;
+     _build_register_packet(&packet, DCC_SERVICE_MODE_PAGE_REGISTER, page, true);
+ 
+-    return context->interface->begin_operation(&packet, &_on_page_select_complete, true, DCC_SERVICE_MODE_COMMAND_REPEAT, DCC_SERVICE_MODE_RECOVERY_COUNT);
++    if (!context->interface->begin_operation(&packet, &_on_page_select_complete, true, DCC_SERVICE_MODE_COMMAND_REPEAT, DCC_SERVICE_MODE_RECOVERY_COUNT)) {
++
++        context->paged_state = PAGED_STATE_IDLE;
++        return false;
++
++    }
++
++    return true;
+ 
+ }
+ 
+@@ -214,7 +221,14 @@ bool DccServiceModePaged_verify(dcc_service_mode_paged_context_t *context, uint1
+     _active_context = context;
+     _build_register_packet(&packet, DCC_SERVICE_MODE_PAGE_REGISTER, page, true);
+ 
+-    return context->interface->begin_operation(&packet, &_on_page_select_complete, true, DCC_SERVICE_MODE_COMMAND_REPEAT, DCC_SERVICE_MODE_RECOVERY_COUNT);
++    if (!context->interface->begin_operation(&packet, &_on_page_select_complete, true, DCC_SERVICE_MODE_COMMAND_REPEAT, DCC_SERVICE_MODE_RECOVERY_COUNT)) {
++
++        context->paged_state = PAGED_STATE_IDLE;
++        return false;
++
++    }
++
++    return true;
+ 
+ }
+ 
+-- 
+2.52.0.windows.1
+

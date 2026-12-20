@@ -1,0 +1,163 @@
+<svg viewBox="0 0 1100 700" xmlns="http://www.w3.org/2000/svg" role="img" font-family="sans-serif">
+<title>RailCom detector front end with optocoupler isolation, adapted from MTB-RC and RWVro/DCC_RailCom_Detector</title>
+<desc>A current-sense resistor with Schottky diode clamp sits in series with one rail. The tapped voltage feeds a dual window comparator referenced to plus and minus 18.5 millivolts, powered from a track-referenced 5 volt rail. Its open-collector output drives a 6N137 optocoupler LED. The optocoupler's output side lives entirely on the Pico's own isolated 3.3 volt supply, crossing no direct electrical connection to the track-referenced side, before reaching a PIO state machine or UART pin.</desc>
+
+<style>
+.wire{stroke:#333;stroke-width:2;fill:none;}
+.sym{stroke:#333;stroke-width:2;fill:#f4f4f4;}
+.symline{stroke:#333;stroke-width:2;fill:none;}
+.dot{fill:#333;}
+.lbl{fill:#111;font-size:15px;}
+.lbl-sm{fill:#444;font-size:12px;}
+.lbl-val{fill:#444;font-size:13px;}
+.accent{fill:#0a5;font-size:12px;}
+.barrier{stroke:#0a5;stroke-width:2;stroke-dasharray:6,5;fill:none;}
+.pkg{stroke:#333;stroke-width:2;fill:#e8e8e8;}
+</style>
+
+<!-- ===== Track rail path: KIN -> R1 -> KOUT ===== -->
+<text x="10" y="70" class="lbl">K IN</text>
+<text x="10" y="86" class="lbl-sm">(cut rail, from booster)</text>
+<line x1="20" y1="140" x2="130" y2="140" class="wire"/>
+
+<rect x="130" y="126" width="90" height="28" rx="3" class="sym"/>
+<text x="175" y="118" text-anchor="middle" class="lbl">R1</text>
+<text x="175" y="163" text-anchor="middle" class="lbl-val">1.5&#8722;1.8 &#8486;</text>
+
+<line x1="220" y1="140" x2="330" y2="140" class="wire"/>
+<circle cx="330" cy="140" r="4" class="dot"/>
+<text x="345" y="120" class="lbl">K OUT</text>
+<line x1="330" y1="140" x2="620" y2="140" class="wire"/>
+<line x1="620" y1="140" x2="960" y2="140" class="wire"/>
+<text x="965" y="145" text-anchor="end" class="lbl-sm">to track (K)</text>
+
+<line x1="70" y1="140" x2="70" y2="55" class="wire"/>
+<line x1="70" y1="55" x2="150" y2="55" class="wire"/>
+<polygon points="150,45 180,55 150,65" class="sym"/>
+<line x1="180" y1="45" x2="180" y2="65" class="symline"/>
+<line x1="180" y1="55" x2="280" y2="55" class="wire"/>
+<line x1="280" y1="55" x2="280" y2="140" class="wire"/>
+<text x="165" y="35" text-anchor="middle" class="lbl-sm">D1</text>
+
+<line x1="70" y1="140" x2="70" y2="225" class="wire"/>
+<line x1="70" y1="225" x2="170" y2="225" class="wire"/>
+<polygon points="220,215 190,225 220,235" class="sym"/>
+<line x1="190" y1="215" x2="190" y2="235" class="symline"/>
+<line x1="220" y1="225" x2="280" y2="225" class="wire"/>
+<line x1="280" y1="225" x2="280" y2="140" class="wire"/>
+<text x="195" y="253" text-anchor="middle" class="lbl-sm">D2</text>
+<text x="165" y="278" text-anchor="middle" class="lbl-sm">Schottky pair (SB120/SS34), &#8776;0.5V clamp</text>
+
+<!-- ===== Sense tap: KOUT -> R2 -> node S ===== -->
+<line x1="450" y1="140" x2="450" y2="220" class="wire"/>
+<rect x="436" y="220" width="28" height="80" rx="3" class="sym"/>
+<text x="480" y="255" class="lbl">R2</text>
+<text x="480" y="273" class="lbl-val">1 k&#8486;</text>
+<line x1="450" y1="300" x2="450" y2="340" class="wire"/>
+<circle cx="450" cy="340" r="4" class="dot"/>
+<text x="465" y="337" class="lbl-sm">S</text>
+
+<!-- ===== Window comparator ===== -->
+<rect x="330" y="360" width="110" height="34" rx="17" class="sym"/>
+<text x="385" y="382" text-anchor="middle" class="lbl-val">+18.5 mV</text>
+<line x1="440" y1="377" x2="530" y2="377" class="wire"/>
+<rect x="330" y="560" width="110" height="34" rx="17" class="sym"/>
+<text x="385" y="582" text-anchor="middle" class="lbl-val">&#8722;18.5 mV</text>
+<line x1="440" y1="577" x2="530" y2="577" class="wire"/>
+
+<line x1="450" y1="340" x2="450" y2="417" class="wire"/>
+<line x1="450" y1="417" x2="530" y2="417" class="wire"/>
+<line x1="450" y1="340" x2="600" y2="340" class="wire"/>
+<line x1="600" y1="340" x2="600" y2="537" class="wire"/>
+<line x1="600" y1="537" x2="530" y2="537" class="wire"/>
+
+<polygon points="530,367 530,427 620,397" class="sym"/>
+<text x="540" y="382" class="lbl-sm">+</text>
+<text x="540" y="420" class="lbl-sm">&#8722;</text>
+<text x="575" y="360" text-anchor="middle" class="lbl-sm">U1A</text>
+<line x1="620" y1="397" x2="700" y2="397" class="wire"/>
+
+<polygon points="530,507 530,567 620,537" class="sym"/>
+<text x="540" y="522" class="lbl-sm">+</text>
+<text x="540" y="560" class="lbl-sm">&#8722;</text>
+<text x="575" y="587" text-anchor="middle" class="lbl-sm">U1B</text>
+<line x1="620" y1="537" x2="700" y2="537" class="wire"/>
+
+<line x1="700" y1="397" x2="700" y2="537" class="wire"/>
+<circle cx="700" cy="467" r="4" class="dot"/>
+<text x="700" y="450" text-anchor="middle" class="lbl-sm">DATA (open collector)</text>
+
+<!-- ===== Track-referenced 5V pull-up ===== -->
+<line x1="700" y1="467" x2="740" y2="467" class="wire"/>
+<circle cx="740" cy="467" r="4" class="dot"/>
+<line x1="740" y1="467" x2="740" y2="440" class="wire"/>
+<rect x="726" y="400" width="28" height="40" rx="3" class="sym"/>
+<line x1="740" y1="400" x2="740" y2="375" class="wire"/>
+<line x1="700" y1="375" x2="780" y2="375" class="wire"/>
+<text x="695" y="368" text-anchor="end" class="lbl-sm">5V, track-ref</text>
+<text x="758" y="425" class="lbl-sm">1k</text>
+
+<!-- series resistor into opto LED -->
+<line x1="740" y1="467" x2="770" y2="467" class="wire"/>
+<rect x="770" y="453" width="40" height="28" rx="3" class="sym"/>
+<text x="790" y="500" text-anchor="middle" class="lbl-sm">470&#8486;</text>
+<line x1="810" y1="467" x2="850" y2="467" class="wire"/>
+
+<!-- ===== Opto package: 6N137 ===== -->
+<rect x="850" y="410" width="140" height="130" rx="6" class="pkg"/>
+<text x="920" y="400" text-anchor="middle" class="lbl">6N137</text>
+
+<!-- LED (input, track side) -->
+<line x1="885" y1="467" x2="885" y2="450" class="wire"/>
+<polygon points="875,450 895,450 885,470" class="sym"/>
+<line x1="875" y1="470" x2="895" y2="470" class="symline"/>
+<line x1="885" y1="470" x2="885" y2="530" class="wire"/>
+<line x1="870" y1="530" x2="900" y2="530" class="wire"/>
+<line x1="877" y1="537" x2="893" y2="537" class="wire"/>
+<line x1="883" y1="544" x2="887" y2="544" class="wire"/>
+<text x="900" y="565" text-anchor="middle" class="lbl-sm">GNDA (track-ref)</text>
+
+<!-- light crossing arrows -->
+<line x1="898" y1="458" x2="915" y2="448" class="wire"/>
+<line x1="898" y1="474" x2="915" y2="464" class="wire"/>
+
+<!-- isolation barrier -->
+<line x1="920" y1="395" x2="920" y2="555" class="barrier"/>
+<text x="870" y="580" text-anchor="middle" class="accent">track-referenced</text>
+<text x="970" y="580" text-anchor="middle" class="accent">Pico 3.3V domain</text>
+
+<!-- output side pins -->
+<line x1="955" y1="410" x2="955" y2="390" class="wire"/>
+<line x1="955" y1="540" x2="955" y2="560" class="wire"/>
+<text x="960" y="405" class="lbl-sm">VCC</text>
+<text x="960" y="558" class="lbl-sm">GND</text>
+<line x1="990" y1="467" x2="1010" y2="467" class="wire"/>
+<text x="960" y="480" class="lbl-sm">VO</text>
+
+<!-- isolated +3.3V rail and pull-up -->
+<line x1="920" y1="380" x2="1060" y2="380" class="wire"/>
+<text x="925" y="373" class="lbl-sm">+3.3V (isolated, Pico supply)</text>
+<line x1="955" y1="390" x2="955" y2="380" class="wire"/>
+<circle cx="1010" cy="467" r="4" class="dot"/>
+<line x1="1010" y1="467" x2="1010" y2="440" class="wire"/>
+<rect x="996" y="400" width="28" height="40" rx="3" class="sym"/>
+<line x1="1010" y1="400" x2="1010" y2="380" class="wire"/>
+<text x="1028" y="425" class="lbl-sm">330</text>
+
+<!-- isolated GND rail -->
+<line x1="920" y1="560" x2="1000" y2="560" class="wire"/>
+<line x1="945" y1="568" x2="965" y2="568" class="wire"/>
+<line x1="950" y1="575" x2="960" y2="575" class="wire"/>
+<text x="960" y="590" text-anchor="middle" class="lbl-sm">GND_iso (RP2350/CS gnd)</text>
+
+<!-- out to RP2350 -->
+<line x1="1010" y1="467" x2="1060" y2="467" class="wire"/>
+<text x="1015" y="452" class="lbl-sm">&#8594; RP2350 UART RX</text>
+<text x="1015" y="500" class="lbl-sm">(global Channel 2</text>
+<text x="1015" y="514" class="lbl-sm">RailCom detector)</text>
+
+<text x="500" y="640" text-anchor="middle" class="lbl-sm">Comparator/LED side powered from a 5V rail self-rectified off the booster line (D3/D4 1N4007 + regulator, per RWVro design) &#8212; no external supply needed for the analog front end</text>
+
+<text x="10" y="605" class="accent">Sense + comparator: MTB-RC (github.com/kmzbrnoI/mtb-rc, Horacek and Rybicka 2024). Opto isolation: RWVro/DCC_RailCom_Detector (github.com/RWVro/DCC_RailCom_Detector)</text>
+<text x="10" y="621" class="accent">Full crossing: zero shared conductor between K IN/K OUT domain and the Pico's 3.3V/GND domain. See command_station_design.md for component list and rationale.</text>
+</svg>

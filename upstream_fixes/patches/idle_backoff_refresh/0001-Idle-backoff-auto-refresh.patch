@@ -1,0 +1,265 @@
+From e037bd4d6cd0628194696ef1aee3241f18fb99c6 Mon Sep 17 00:00:00 2001
+From: Bob <bocabobgamble@gmail.com>
+Date: Tue, 22 Sep 2026 09:16:54 -0400
+Subject: [PATCH] DCC scheduler: idle-backoff auto-refresh (OpenDccCLib
+ feature, U9)
+
+Raising the train node pool to 32 (previous commit) exposed a real cost in
+the vendored DCC packet scheduler: DccScheduler_run()'s auto-refresh
+round-robin gives every active slot an equal turn forever, moving or not, so
+a large pool of mostly-idle locomotives dilutes the refresh rate for
+whichever ones are actually being driven right when it matters. A decoder
+does not need an unchanged command often -- S-9.2 sets no minimum rate for
+one -- it needs a new one promptly and a periodic keep-alive after that.
+
+Each auto-refresh slot now gets a burst of fast, every-round sends right
+after DccScheduler_insert() gives it new packet data (three, not one, so a
+lost packet on the rails doesn't cost the whole update), then drops to one
+send every ~170 round-robin turns (roughly a second at this scheduler's
+usual pace, a deliberately conservative margin under any decoder's own
+packet-loss timeout, not a number the standard sets) until the next real
+change. Two new fields on dcc_scheduler_slot_t (dcc_types.h); a new
+_tick_cold_countdowns(), called once per packet cycle from
+DccScheduler_run(), ages every cold slot's wait down independently of which
+slot the round-robin actually picks that cycle, so one slot's cadence does
+not depend on how many others -- hot or cold -- exist around it.
+
+_select_refresh() is two passes, not one: any slot still owed a prompt send
+always wins the cycle over every merely-due cold slot. Found necessary by
+simulation before it reached this file: several locomotives commanded around
+the same real time (a session start, several throttles picked up together)
+end up with loosely synchronized cold countdowns, so a BATCH of them can
+come due the same cycle, and a single combined scan would let round-robin
+order decide -- possibly queuing a just-issued real command behind up to
+199 merely-due keep-alives. The two-pass version removes that path
+entirely while leaving round-robin fairness within each tier untouched.
+
+Checked by a standalone Python simulation of the exact state machine (not
+part of either repo): single-slot burst-then-settle shape, a continuous
+stream of changes staying at full rate, many cold slots not queuing behind
+each other, one active slot getting full attention among many idle ones, and
+the batch-pile-up case that found the two-pass fix, across many repeat
+periods. NOT bench-tested on real hardware yet.
+
+This is a feature addition to vendored OpenDccCLib (src/dcc/), not a bug
+fix -- ledgered as U9 in upstream_fixes/README.md, proposal drafted in
+upstream_fixes/PROPOSAL_idle_backoff_refresh.md (not yet posted), same
+treatment as OpenLcbCLib's L1. Local additions marked inline with
+[local, 2026-09-22].
+
+Both configurations build with no warnings in these two files (normal
+192.6 KB flash / 51.7 KB RAM, +16 B from this commit alone).
+
+Co-Authored-By: Claude Sonnet 5 <noreply@anthropic.com>
+---
+ src/dcc/dcc_scheduler.c | 126 +++++++++++++++++++++++++++++++++++++++-
+ src/dcc/dcc_types.h     |   8 +++
+ 2 files changed, 132 insertions(+), 2 deletions(-)
+
+diff --git a/src/dcc/dcc_scheduler.c b/src/dcc/dcc_scheduler.c
+index d7a6452..0789905 100644
+--- a/src/dcc/dcc_scheduler.c
++++ b/src/dcc/dcc_scheduler.c
+@@ -31,11 +31,48 @@
+  * @date 13 Apr 2026
+  */
+ 
++/* [local, 2026-09-22] Idle-backoff refresh -- a feature addition, not a fix, added for
++ * LCC_RPiPico_CommandStation at the user's direction when its train node pool grew from 4 to
++ * 32 (see USER_DEFINED_TRAIN_NODE_COUNT's own comment, openlcb_user_config.h). Ledgered as
++ * U9 in upstream_fixes/README.md; proposal upstream_fixes/PROPOSAL_idle_backoff_refresh.md.
++ *
++ * WITHOUT this, DccScheduler_run()'s auto-refresh round-robin gives every active slot an
++ * equal turn forever, whether its locomotive is actively being driven or has been sitting at
++ * one unchanging speed for the last ten minutes -- so a large pool of mostly-idle
++ * locomotives dilutes the refresh rate for the few that are actually moving right when it
++ * matters. A DCC decoder does not need to hear an unchanged command often; it needs to hear
++ * a NEW one promptly, and something periodically after that only so it knows the command
++ * station is still there (S-9.2 sets no hard rate for the latter -- the RailCom cutout timing
++ * elsewhere in this codebase is the only place this project has needed to be that literal
++ * about the standard).
++ *
++ * The fix: each slot gets a burst of REFRESH_PROMPT_SENDS fast, every-round sends right
++ * after DccScheduler_insert() gives it new packet data (repeated a few times, not once, in
++ * case one is lost on the rails -- decoders already drop torn packets on their own XOR
++ * check), then drops to one send every REFRESH_COLD_INTERVAL rounds until the next real
++ * change. _tick_cold_countdowns() ages every slot's cooldown down once per packet cycle,
++ * independently of which slot the round-robin actually picks that cycle, so a cold slot's
++ * own cadence stays ~1 second regardless of how many other slots -- hot or cold -- exist
++ * around it (a slot's own countdown is the only state that changes it; nothing here alters
++ * an OTHER slot's timing).
++ */
++
+ #include "dcc_scheduler.h"
+ #include <string.h>
+ 
+ #ifdef DCC_COMPILE_COMMAND_STATION
+ 
++/* [local, 2026-09-22] REFRESH_PROMPT_SENDS: repeats of a just-changed command, at full
++ * round-robin rate, before it is considered steady-state. REFRESH_COLD_INTERVAL: round-robin
++ * turns between sends of a steady-state slot once it drops to backoff (about one packet
++ * cycle each -- see DccScheduler_run() -- so 170 is roughly one second at this scheduler's
++ * usual pace; chosen as a conservative margin comfortably under any decoder's own
++ * packet-loss safety timeout, not derived from a specific NMRA number, since the standard
++ * does not set one for an unchanged command). Both cost one byte per slot either way
++ * (dcc_types.h); slots are cheap, so there was no reason to make either tight. */
++#define REFRESH_PROMPT_SENDS   3
++#define REFRESH_COLD_INTERVAL  170
++
+ // =============================================================================
+ // Internal helpers
+ // =============================================================================
+@@ -128,7 +165,22 @@ static int16_t _select_one_shot(dcc_scheduler_context_t *context) {
+ 
+     /**
+      * @brief Select the next auto-refresh slot via round-robin.
+-     * @return Slot index, or -1 if no refresh slots exist.
++     * @return Slot index, or -1 if no refresh slots are due.
++     *
++     * [local, 2026-09-22] Idle-backoff refresh, in two passes, not one -- found necessary by
++     * simulation (scratchpad, not kept in the repo), not by inspection: with many
++     * locomotives assigned around the same real time (a session start, several throttles
++     * picked up together), their cold_countdowns drift back into sync often enough that a
++     * BATCH of them can come due on the very same cycle. A single combined scan would let
++     * that batch's round-robin order decide who goes first, which could put a just-issued
++     * real command (prompt_sends_left > 0) behind up to SLOT_COUNT-1 merely-due keep-alives
++     * that happen to sit earlier in the ring -- exactly the delay this whole feature exists
++     * to avoid. So: ANY slot still inside its prompt burst always wins the cycle over EVERY
++     * merely-due cold slot, whatever their ring positions; only once none remain does a due
++     * cold slot get picked. Round-robin fairness still holds WITHIN each tier (several
++     * simultaneously-hot slots still take turns fairly among themselves, and so do several
++     * simultaneously-due cold ones) -- this only stops a cold slot's turn from ever bumping
++     * a hot one's, not equal slots' fairness with each other.
+      */
+ static int16_t _select_refresh(dcc_scheduler_context_t *context) {
+ 
+@@ -138,8 +190,23 @@ static int16_t _select_refresh(dcc_scheduler_context_t *context) {
+     for (scan_count = 0; scan_count < USER_DEFINED_DCC_SCHEDULER_SLOT_COUNT; scan_count++) {
+ 
+         uint8_t slot_index = (start_index + scan_count) % USER_DEFINED_DCC_SCHEDULER_SLOT_COUNT;
++        dcc_scheduler_slot_t *slot = &context->slots[slot_index];
+ 
+-        if (context->slots[slot_index].active && context->slots[slot_index].auto_refresh) {
++        if (slot->active && slot->auto_refresh && slot->prompt_sends_left > 0) {
++
++            context->refresh_index = (slot_index + 1) % USER_DEFINED_DCC_SCHEDULER_SLOT_COUNT;
++            return (int16_t)slot_index;
++
++        }
++
++    }
++
++    for (scan_count = 0; scan_count < USER_DEFINED_DCC_SCHEDULER_SLOT_COUNT; scan_count++) {
++
++        uint8_t slot_index = (start_index + scan_count) % USER_DEFINED_DCC_SCHEDULER_SLOT_COUNT;
++        dcc_scheduler_slot_t *slot = &context->slots[slot_index];
++
++        if (slot->active && slot->auto_refresh && slot->cold_countdown == 0) {
+ 
+             context->refresh_index = (slot_index + 1) % USER_DEFINED_DCC_SCHEDULER_SLOT_COUNT;
+             return (int16_t)slot_index;
+@@ -169,6 +236,33 @@ void DccScheduler_initialize(dcc_scheduler_context_t *context, const interface_d
+     for (slot_index = 0; slot_index < USER_DEFINED_DCC_SCHEDULER_SLOT_COUNT; slot_index++) {
+ 
+         context->slots[slot_index].active = false;
++        context->slots[slot_index].prompt_sends_left = 0;   /* [local, 2026-09-22] idle-backoff refresh */
++        context->slots[slot_index].cold_countdown = 0;
++
++    }
++
++}
++
++/* [local, 2026-09-22] Idle-backoff refresh: ages every slot's cold-backoff countdown down by
++ * one, once per call. Called once per packet cycle from DccScheduler_run() (gated behind the
++ * same "a new packet is actually due" checks as the rest of that function), independently of
++ * the round-robin scan below, so a cold slot's own cadence does not depend on where it sits
++ * relative to whichever slot gets chosen that cycle or how many other slots exist. Cheap: a
++ * linear scan of the whole slot array, same cost class as _find_slot/_find_free_slot/
++ * _select_one_shot/_select_refresh already are, once per ~5-6 ms packet cycle. */
++static void _tick_cold_countdowns(dcc_scheduler_context_t *context) {
++
++    uint8_t slot_index;
++
++    for (slot_index = 0; slot_index < USER_DEFINED_DCC_SCHEDULER_SLOT_COUNT; slot_index++) {
++
++        dcc_scheduler_slot_t *slot = &context->slots[slot_index];
++
++        if (slot->active && slot->auto_refresh && slot->prompt_sends_left == 0 && slot->cold_countdown > 0) {
++
++            slot->cold_countdown--;
++
++        }
+ 
+     }
+ 
+@@ -211,6 +305,13 @@ bool DccScheduler_insert(dcc_scheduler_context_t *context, const dcc_packet_t *p
+     context->slots[slot_index].auto_refresh = auto_refresh;
+     context->slots[slot_index].active = true;
+ 
++    /* [local, 2026-09-22] Idle-backoff refresh: new packet data (a real command, whether
++     * this is a brand new slot or fresh content in an existing one) is always due promptly,
++     * so it takes priority over any cold-backoff wait this slot might have been in. Harmless
++     * for a one-shot (auto_refresh == false) slot: _select_refresh() never looks at it. */
++    context->slots[slot_index].prompt_sends_left = REFRESH_PROMPT_SENDS;
++    context->slots[slot_index].cold_countdown = 0;
++
+     return true;
+ 
+ }
+@@ -311,6 +412,12 @@ void DccScheduler_run(dcc_scheduler_context_t *context) {
+ 
+     }
+ 
++    /* [local, 2026-09-22] Idle-backoff refresh: past this point a new packet is genuinely
++     * about to be chosen, i.e. this call represents one packet cycle -- age every cold
++     * slot's countdown by one before choosing, so a slot's own cadence is independent of
++     * which slot (if any) ends up chosen below. */
++    _tick_cold_countdowns(context);
++
+     /* 1. Try one-shot packets first (highest priority wins) */
+     slot_index = _select_one_shot(context);
+ 
+@@ -376,6 +483,21 @@ void DccScheduler_run(dcc_scheduler_context_t *context) {
+ 
+         }
+ 
++        /* [local, 2026-09-22] Idle-backoff refresh: consume one send of the prompt burst, if
++         * this slot still had one due; once the burst is spent (whether that just happened,
++         * or it already was), start (or restart) the cold-backoff wait. */
++        if (context->slots[slot_index].prompt_sends_left > 0) {
++
++            context->slots[slot_index].prompt_sends_left--;
++
++        }
++
++        if (context->slots[slot_index].prompt_sends_left == 0) {
++
++            context->slots[slot_index].cold_countdown = REFRESH_COLD_INTERVAL;
++
++        }
++
+         return;
+ 
+     }
+diff --git a/src/dcc/dcc_types.h b/src/dcc/dcc_types.h
+index 717c460..214f384 100644
+--- a/src/dcc/dcc_types.h
++++ b/src/dcc/dcc_types.h
+@@ -274,6 +274,14 @@ typedef struct {
+     bool auto_refresh;          /**< true = keep in refresh cycle indefinitely */
+     bool active;                /**< true = slot is in use */
+ 
++    /* [local, 2026-09-22] Idle-backoff refresh -- see the block comment above
++     * DccScheduler_run() in dcc_scheduler.c. A slot with a real command pending
++     * (prompt_sends_left > 0) is refreshed every round; once that burst is used up it is
++     * refreshed only once every REFRESH_COLD_INTERVAL rounds (cold_countdown) until the
++     * next real command resets both. */
++    uint8_t prompt_sends_left;  /**< >0: still inside the fast burst right after a real command */
++    uint8_t cold_countdown;     /**< when prompt_sends_left==0: round-robin turns left before the next send */
++
+ } dcc_scheduler_slot_t;
+ 
+ // =============================================================================
+-- 
+2.52.0.windows.1
+

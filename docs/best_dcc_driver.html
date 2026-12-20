@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Best DCC Driver</title><style>
+@page { size: Letter; margin: 0.7in 0.75in; }
+html { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+body { font-family: "Segoe UI", Arial, sans-serif; font-size: 10.5pt; line-height: 1.45; color: #1a1a1a; margin: 0; }
+h1 { font-size: 22pt; margin: 0 0 2pt 0; font-weight: 650; }
+.byline { color: #666; margin: 0 0 14pt 0; font-size: 9.5pt; }
+.lead { font-size: 11.5pt; }
+h2 { font-size: 14pt; margin: 18pt 0 6pt 0; font-weight: 650; break-after: avoid; page-break-after: avoid; }
+p { margin: 0 0 7pt 0; }
+a { color: #1f5fbf; text-decoration: none; }
+table { border-collapse: collapse; width: 100%; margin: 4pt 0 9pt 0; font-size: 9.5pt; break-inside: avoid; page-break-inside: avoid; }
+table.wide { font-size: 8.6pt; }
+th, td { border: 0.6pt solid #cfcfcf; padding: 4pt 5pt; text-align: left; vertical-align: top; }
+th { background: #f2f2f2; font-weight: 600; }
+tr { break-inside: avoid; page-break-inside: avoid; }
+figure { margin: 6pt 0 10pt 0; break-inside: avoid; page-break-inside: avoid; }
+figure svg { width: 100%; height: auto; display: block; }
+figcaption { color: #666; font-size: 8.5pt; margin-top: 2pt; }
+ol, ul { margin: 0 0 8pt 0; padding-left: 20pt; }
+li { margin: 0 0 4pt 0; }
+li ul { margin-top: 4pt; }
+.sources { font-size: 9.5pt; }
+</style></head>
+<body>
+<h1>Best DCC Driver</h1>
+<p class="byline">Sep 28, 2026 · Bob</p>
+
+<p class="lead">Keep the DRV8874 in the command station, and get more current from a separate discrete power stage built as a “de-integrated DRV8874”. Neither the NB1B nor the TrainBoss circuit should be built as drawn. The command station firmware already runs, bench-validated, on Pololu DRV8874 carriers.</p>
+
+<h2>Crispness and emissions</h2>
+<p>The DRV8874’s edges are already at least 50 times steeper than NMRA requires. The open question is how fast a discrete bridge should switch, not whether it can be crisper.</p>
+<p>Each DRV8874 output rises and falls in 150 ns at 24 V, about 130 V/µs (<a href="https://www.ti.com/lit/ds/symlink/drv8874.pdf">datasheet</a>). The track voltage is the difference of the two outputs, so it swings faster still. <a href="https://www.nmra.org/sites/default/files/standards/sandrp/DCC/S/s-9.1_electrical_standards_for_digital_command_control.pdf">NMRA S-9.1</a> asks for 2.5 V/µs through ±4 V, and ‘1’ half-bits of 55–61 µs that differ by at most 3 µs; the command station measures 58 and 58 µs.</p>
+<p>One exception: above its current limit (2.94 A on the built main track), the DRV8874 chops, braking the track to 0 V for up to 25 µs. That can corrupt bits, but only under overload or inrush. A bad trace seen on a DRV8874 is worth checking for load first.</p>
+<p>Faster edges push energy up in frequency. Above about 1/(π × edge time), a trapezoidal waveform’s spectrum falls at 40 dB per decade instead of 20. So a ten times faster edge carries about 20 dB more energy above 30 MHz, where radiated-emission limits begin.</p>
+<table>
+<thead><tr><th>Edge time (10–90 %)</th><th>Typical source</th><th>Spectrum corner, 1/(π·t)</th><th>Energy above 30 MHz vs DRV8874</th></tr></thead>
+<tbody>
+<tr><td>15 ns</td><td>Discrete bridge with 10 Ω gate resistors (estimate)</td><td>21 MHz</td><td>+20 dB</td></tr>
+<tr><td>150 ns</td><td>DRV8874 (datasheet)</td><td>2.1 MHz</td><td>0 dB (reference)</td></tr>
+<tr><td>500 ns</td><td>Discrete bridge slowed on purpose</td><td>0.64 MHz</td><td>−10.5 dB</td></tr>
+<tr><td>1 µs</td><td>Slowest sensible choice</td><td>0.32 MHz</td><td>−16.5 dB</td></tr>
+</tbody>
+</table>
+<p>This is a first-order model: it ranks designs, it does not predict a compliance margin. Long, unshielded track buses radiate that energy and ring on fast edges. NB1B fits a 15 Ω / 10 nF output filter and ferrite beads, noting that the values may need adjusting for the best waveform.</p>
+<p>Slowing edges costs little. Even a 1 µs edge on a ±15 V track slopes at about 24 V/µs, ten times S-9.1’s minimum. Switching loss at DCC rates is at most about 1.5 W at 10 A and 18 V with 0.5 µs edges, comparable to the conduction loss of two 10 mΩ FETs (2 W). A discrete design should aim for a few hundred ns and make it adjustable.</p>
+
+<h2>Die changes</h2>
+<p>The risk is real but not specific to the DRV8874. A discrete bridge moves it to the gate driver rather than removing it.</p>
+<p>A revised die still has to meet the published datasheet. The firmware relies only on datasheet behavior: the 450 µA/A current mirror, the VREF current limit, overcurrent shutdown and nFAULT. The one part-to-part spread that caused trouble, the mirror’s ±30 mA offset below 0.4 A, is already handled: the programming track detects an ACK relative to a tracked baseline.</p>
+<p>Every design on hand has a single-source part. In the discrete ones it is the gate driver: HIP4082 (Renesas) in TrainBoss, L6384E (ST) in NB1B, DRV8701 (TI) in the proposed module. Mike Bolton’s 2011 NB1B notes record the same problem: his earlier booster’s driver IC had become “quite difficult to get”.</p>
+<p>What discrete does buy is commodity FETs with many equivalents, and switching speed, dead time and trip current set by your own resistors. Either way, stock the critical part and keep the power stage a replaceable module. The carrier socket and the firmware’s per-board current-sense settings already allow that.</p>
+
+<h2>Current</h2>
+<p>This is the real limit: about 3 A continuous, even with the chip on a well-cooled board.</p>
+<figure><svg viewBox='0 0 760 380' xmlns='http://www.w3.org/2000/svg' font-family='Segoe UI, Arial, sans-serif' font-size='12' role='img' aria-label='Thermal shutdown arrives near 3.5 A, so about 3 A is the continuous ceiling'><text x='24' y='30' font-size='16' font-weight='600' fill='#1a1a1a'>Thermal shutdown arrives near 3.5 A, so about 3 A is the continuous ceiling</text><text x='24' y='52' fill='#666666'>DRV8874 junction temperature (°C), JEDEC board, θJA 36 °C/W</text><line x1='72' x2='640' y1='304.0' y2='304.0' stroke='#9a9a9a'/><text x='62' y='308.0' text-anchor='end' fill='#666666'>0</text><line x1='72' x2='640' y1='248.0' y2='248.0' stroke='#e3e3e3'/><text x='62' y='252.0' text-anchor='end' fill='#666666'>50</text><line x1='72' x2='640' y1='192.0' y2='192.0' stroke='#e3e3e3'/><text x='62' y='196.0' text-anchor='end' fill='#666666'>100</text><line x1='72' x2='640' y1='136.0' y2='136.0' stroke='#e3e3e3'/><text x='62' y='140.0' text-anchor='end' fill='#666666'>150</text><line x1='72' x2='640' y1='80.0' y2='80.0' stroke='#e3e3e3'/><text x='62' y='84.0' text-anchor='end' fill='#666666'>200</text><text x='72.0' y='326' text-anchor='middle' fill='#666666'>0</text><text x='214.0' y='326' text-anchor='middle' fill='#666666'>1</text><text x='356.0' y='326' text-anchor='middle' fill='#666666'>2</text><text x='498.0' y='326' text-anchor='middle' fill='#666666'>3</text><text x='640.0' y='326' text-anchor='middle' fill='#666666'>4</text><text x='356' y='352' text-anchor='middle' fill='#666666'>Continuous track current (A)</text><line x1='72' x2='569.0' y1='124.8' y2='124.8' stroke='#8a8a8a' stroke-dasharray='4 4'/><text x='80' y='118.8' fill='#666666'>Thermal shutdown, minimum 160 °C</text><line x1='498.0' x2='498.0' y1='304.0' y2='80.0' stroke='#8a8a8a' stroke-dasharray='2 4'/><text x='504.0' y='296.0' fill='#666666'>3 A practical ceiling</text><polyline fill='none' stroke='#2f6fd6' stroke-width='2.5' stroke-linejoin='round' points='72.0,276.0 107.5,275.4 143.0,274.0 178.5,271.4 214.0,267.7 249.5,262.8 285.0,256.5 320.5,248.9 356.0,239.4 391.5,228.0 427.0,214.2 462.5,197.5 498.0,177.2 533.5,152.2 569.0,121.2'/><circle cx='72.0' cy='276.0' r='3' fill='#2f6fd6'/><circle cx='107.5' cy='275.4' r='3' fill='#2f6fd6'/><circle cx='143.0' cy='274.0' r='3' fill='#2f6fd6'/><circle cx='178.5' cy='271.4' r='3' fill='#2f6fd6'/><circle cx='214.0' cy='267.7' r='3' fill='#2f6fd6'/><circle cx='249.5' cy='262.8' r='3' fill='#2f6fd6'/><circle cx='285.0' cy='256.5' r='3' fill='#2f6fd6'/><circle cx='320.5' cy='248.9' r='3' fill='#2f6fd6'/><circle cx='356.0' cy='239.4' r='3' fill='#2f6fd6'/><circle cx='391.5' cy='228.0' r='3' fill='#2f6fd6'/><circle cx='427.0' cy='214.2' r='3' fill='#2f6fd6'/><circle cx='462.5' cy='197.5' r='3' fill='#2f6fd6'/><circle cx='498.0' cy='177.2' r='3' fill='#2f6fd6'/><circle cx='533.5' cy='152.2' r='3' fill='#2f6fd6'/><circle cx='569.0' cy='121.2' r='3' fill='#2f6fd6'/><polyline fill='none' stroke='#e8692f' stroke-width='2.5' stroke-linejoin='round' points='72.0,259.2 107.5,258.6 143.0,257.1 178.5,254.3 214.0,250.4 249.5,245.2 285.0,238.6 320.5,230.4 356.0,220.3 391.5,208.2 427.0,193.6 462.5,175.9 498.0,154.3 533.5,127.8 569.0,94.9'/><circle cx='72.0' cy='259.2' r='3' fill='#e8692f'/><circle cx='107.5' cy='258.6' r='3' fill='#e8692f'/><circle cx='143.0' cy='257.1' r='3' fill='#e8692f'/><circle cx='178.5' cy='254.3' r='3' fill='#e8692f'/><circle cx='214.0' cy='250.4' r='3' fill='#e8692f'/><circle cx='249.5' cy='245.2' r='3' fill='#e8692f'/><circle cx='285.0' cy='238.6' r='3' fill='#e8692f'/><circle cx='320.5' cy='230.4' r='3' fill='#e8692f'/><circle cx='356.0' cy='220.3' r='3' fill='#e8692f'/><circle cx='391.5' cy='208.2' r='3' fill='#e8692f'/><circle cx='427.0' cy='193.6' r='3' fill='#e8692f'/><circle cx='462.5' cy='175.9' r='3' fill='#e8692f'/><circle cx='498.0' cy='154.3' r='3' fill='#e8692f'/><circle cx='533.5' cy='127.8' r='3' fill='#e8692f'/><circle cx='569.0' cy='94.9' r='3' fill='#e8692f'/><text x='579.0' y='98.9' font-weight='600' fill='#1a1a1a'>40 °C air</text><text x='579.0' y='125.2' font-weight='600' fill='#1a1a1a'>25 °C air</text></svg><figcaption>Computed from DRV8874 datasheet values (SLVSF66A) · 0–3.5 A</figcaption></figure>
+<p>The model assumes two 100 mΩ switches in series at 25 °C, rising about 0.4 % per °C (datasheet Figures 6 and 7). Heat leaves at 36 °C/W, the datasheet’s θJA on a JEDEC test board. Shutdown arrives at 3.5 A in 25 °C air and 3.3 A in 40 °C air; Pololu rates its smaller carrier board at 2.1 A.</p>
+<p>At 5 A the loss is 5 W with a cold die and over 7 W hot, far beyond what the package can shed. DCC-EX rates its DRV8874 shield at “5A peak per channel”. The command station’s 5 A board option sets a 4.2 A default trip, so a steady 4 A load would likely end in thermal shutdown instead.</p>
+<p>Large scales run up to 24 V under S-9.1, and their boosters commonly supply 5–10 A per district. That needs discrete FETs.</p>
+
+<h2>Options side by side</h2>
+<p>Only the DRV8874 and the proposed module both short the rails for RailCom and protect themselves within microseconds.</p>
+<table class="wide">
+<thead><tr><th>Option</th><th>Continuous current</th><th>Edge time</th><th>On a hard short</th><th>RailCom cutout</th><th>Single-source part</th></tr></thead>
+<tbody>
+<tr><td>DRV8874 on Pololu carriers (built, v1C board)</td><td>2.1 A (Pololu rating)</td><td>150 ns, fixed</td><td>Limits itself; shuts off after 3 µs above 6 A</td><td>Brakes: both low-side FETs on</td><td>DRV8874 (TI)</td></tr>
+<tr><td>DRV8874 on the board itself (designed, not built)</td><td>About 3 A</td><td>150 ns, fixed</td><td>Same as above</td><td>Same as above</td><td>DRV8874 (TI)</td></tr>
+<tr><td>NB1B (Booster board, schematic only)</td><td>Set by FETs and heatsink; its notes say up to 10 A</td><td>Tens of ns (estimate), with an output filter</td><td>Trips after 3 or 30 ms; a linear limiter carries the fault until then</td><td>All four FETs off: fails S-9.3.2</td><td>L6384E (ST)</td></tr>
+<tr><td>TrainBoss (Mustangpeak)</td><td>Set by FETs; its 82 mΩ shunt burns 2 W at 5 A</td><td>Tens of ns (estimate)</td><td>No hardware trip; only the supply limits a hard short</td><td>Can brake: the processor drives all four gates</td><td>HIP4082 (Renesas)</td></tr>
+<tr><td>Proposed DRV8701E module</td><td>Set by FETs; 5–10 A is practical</td><td>Adjustable in six steps</td><td>Chops at a VREF-set limit; FET overcurrent shutdown after 4.5 µs</td><td>Brakes, like the DRV8874</td><td>DRV8701 (TI)</td></tr>
+</tbody>
+</table>
+<p>Edge times marked as estimates are inferred from gate resistor values, not measured.</p>
+
+<h2>NB1B and TrainBoss as drawn</h2>
+<p>Both carry good ideas, but neither should be built as drawn.</p>
+<p><strong>NB1B</strong> (Mike Bolton, MERG, Issue 1 Rev F, January 2011) keeps all protection in hardware. A 22 mΩ shunt feeds a comparator with a 3 or 30 ms delay and a 0.5 s off-and-retry. A watchdog shuts the bridge off if DCC stops for 10 ms.</p>
+<p>Its cutout, though, turns all four FETs off; the notes call the output impedance “very high”. <a href="https://www.nmra.org/sites/default/files/standards/sandrp/DCC/S/s-9.3.2_bi-directional_communication.pdf">NMRA S-9.3.2</a> requires a booster to short the rails in the cutout, with at most 10 mV across them at 34 mA. The fix: drive both L6384E inputs low for the cutout, so both low-side FETs conduct, instead of using the shutdown pin.</p>
+<p>During the 3–30 ms delay, the FETs rely on a linear current limiter (Q6). The notes say it overheats when a short persists.</p>
+<p><strong>TrainBoss</strong> (Mustangpeak Engineering, March 2025) is a compact modern stage: a HIP4082 driving four 60 V DPAK FETs. The processor drives all four gate inputs, so its cutout can be a proper brake.</p>
+<p>It has no fast hardware overcurrent path. Its current signal is filtered to tens of milliseconds (1 kΩ + 1 kΩ into 22 µF), so only the supply limits a hard short. Its 10 Ω gate resistors likely give edges of tens of ns.</p>
+<p>Its disable pin is pulled low, so the bridge stays enabled while the processor resets. Floating driver inputs during processor resets degraded two Pololu carriers on this project’s bench before pull-downs were added.</p>
+
+<h2>Recommendation</h2>
+<p>Keep the DRV8874 where it works, and develop the high-current stage as a drop-in module, tested on the working command station.</p>
+<ol>
+<li><strong>Command station: stay with the DRV8874.</strong> Keep it permanently on the programming track (300 mA limit) and the LCC-cable repeater (473 mA). At the next board spin, mount the chip directly: better cooling, no carrier resistors in the way, no Pololu dependency.</li>
+<li><strong>Build a “de-integrated DRV8874”: a module with the Pololu carrier’s pinout.</strong> Inside: a <a href="https://www.ti.com/lit/ds/symlink/drv8701.pdf">DRV8701E</a> gate driver, four logic-level N-channel FETs and a sense resistor. It plugs into the main track’s carrier position on the working board.
+<ul>
+<li>EN low brakes the bridge, so the RailCom cutout works as it does today.</li>
+<li>It chops at a VREF-set limit with a 25 µs off time, like the DRV8874, and has overcurrent, undervoltage and thermal shutdown reported on nFAULT.</li>
+<li>One resistor sets gate drive in six steps (6–150 mA source, 12.5–300 mA sink), which sets the edge time.</li>
+<li>The firmware needs one new board entry: the sense amplifier’s 20 V/V gain and 50–250 mV offset replace the DRV8874’s current mirror.</li>
+</ul></li>
+<li><strong>Settle crisp versus emissions on the bench.</strong> Compare the carrier with the module on the same command station, at several gate-drive settings:
+<ul>
+<li>edges and ringing at the far end of a real track bus;</li>
+<li>S-9.1 slope and half-bit timing at no load and full load;</li>
+<li>RailCom reads in that district;</li>
+<li>a dead short at the far end;</li>
+<li>relative emissions with a near-field probe and a low-cost analyzer such as a tinySA, for comparison, not certification.</li>
+</ul></li>
+<li><strong>Use the winner as the Booster’s power stage</strong>, with NB1B’s hardware-only protection around it and its cutout changed to brake the rails.</li>
+<li><strong>If no TI part is wanted in the power path</strong>, build the same module from two half-bridge drivers plus a comparator and one-shot for the current limit. That is more parts, and the current limit becomes your own design.</li>
+</ol>
+
+<h2>Sources</h2>
+<ul class="sources">
+<li><a href="https://www.ti.com/lit/ds/symlink/drv8874.pdf">TI DRV8874 datasheet</a>, SLVSF66A, December 2019: edge times, on-resistance, θJA, current regulation, overcurrent protection.</li>
+<li><a href="https://www.ti.com/lit/ds/symlink/drv8701.pdf">TI DRV8701 datasheet</a>, SLVSCX5B, July 2015: gate drive steps, sense amplifier, protection.</li>
+<li><a href="https://www.nmra.org/sites/default/files/standards/sandrp/DCC/S/s-9.1_electrical_standards_for_digital_command_control.pdf">NMRA S-9.1</a>, as posted on nmra.org, dated 16 June 2026: transition rate, half-bit timing, track voltage by scale.</li>
+<li><a href="https://www.nmra.org/sites/default/files/standards/sandrp/DCC/S/s-9.3.2_bi-directional_communication.pdf">NMRA S-9.3.2</a>, draft of 3 January 2021: the cutout must short the rails, 10 mV at 34 mA.</li>
+<li>NB1B schematic and design notes, Mike Bolton, MERG, Issue 1 Rev F, 24 January 2011 (copies held locally).</li>
+<li>TrainBoss schematic, Mustangpeak Engineering, 15 March 2025 (KiCad project held locally).</li>
+<li>DCC-EX EX-MotorShield8874 README (copy held locally): “5A peak per channel”.</li>
+<li>LCC_RPiPico_CommandStation design notes and bench results: carrier resistor values, current limits, the reset damage.</li>
+</ul>
+</body></html>

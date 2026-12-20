@@ -1,0 +1,429 @@
+From aba496140b863b8fe38c48a387019939df82c302 Mon Sep 17 00:00:00 2001
+From: Bob <bocabobgamble@gmail.com>
+Date: Fri, 25 Sep 2026 22:40:58 -0400
+Subject: [PATCH] Fill in source_id for messages from a train listener
+
+On CAN a received message carries only the sender's alias, so its source_id
+stays 0. _forward_to_next_listener() skips the listener that sent a command by
+comparing entry->node_id with incoming->source_id, so that skip never matched,
+and a train forwarded every command straight back to its sender. JMRI attaches
+itself as a listener of the train it drives, so every speed and function
+command it sent came back to it flagged as forwarded.
+
+The CAN receive side now looks the sender's alias up in the listener alias
+table and fills in source_id before a single-frame or completed multi-frame
+message is queued:
+- new AliasMappingListener_find_by_alias();
+- new optional listener_find_by_alias in interface_can_rx_message_handler_t,
+  wired in can_config.c under OPENLCB_COMPILE_TRAIN (NULL = not linked in).
+
+It relies on the listener's alias being resolved, which the existing listener
+verification already does when a listener attaches.
+
+Tests: find_by_alias (resolved, unknown, zero, after unregister, after flush);
+the RX handler fills source_id for a listener's single frame and completed
+multi-frame message, leaves it 0 for other senders and when the lookup is not
+linked in, and does not look up while a message is still being assembled.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/drivers/canbus/alias_mapping_listener.c   |  23 +++
+ src/drivers/canbus/alias_mapping_listener.h   |  13 ++
+ .../canbus/alias_mapping_listener_Test.cxx    |  67 +++++++++
+ src/drivers/canbus/can_config.c               |   1 +
+ src/drivers/canbus/can_rx_message_handler.c   |  30 ++++
+ src/drivers/canbus/can_rx_message_handler.h   |  11 ++
+ .../canbus/can_rx_message_handler_Test.cxx    | 131 ++++++++++++++++++
+ 7 files changed, 276 insertions(+)
+
+diff --git a/src/drivers/canbus/alias_mapping_listener.c b/src/drivers/canbus/alias_mapping_listener.c
+index bb53a906..9ad543b1 100644
+--- a/src/drivers/canbus/alias_mapping_listener.c
++++ b/src/drivers/canbus/alias_mapping_listener.c
+@@ -240,6 +240,29 @@ listener_alias_entry_t *AliasMappingListener_find_by_node_id(node_id_t node_id)
+ 
+     return NULL;
+ 
++}
++
++    /** @brief Finds the entry holding a resolved alias. */
++listener_alias_entry_t *AliasMappingListener_find_by_alias(uint16_t alias) {
++
++    if (alias == 0) {
++
++        return NULL;
++
++    }
++
++    for (int i = 0; i < LISTENER_ALIAS_TABLE_DEPTH; i++) {
++
++        if ((_table[i].node_id != 0) && (_table[i].alias == alias)) {
++
++            return &_table[i];
++
++        }
++
++    }
++
++    return NULL;
++
+ }
+ 
+     /**
+diff --git a/src/drivers/canbus/alias_mapping_listener.h b/src/drivers/canbus/alias_mapping_listener.h
+index 9ef0a939..268dd9c3 100644
+--- a/src/drivers/canbus/alias_mapping_listener.h
++++ b/src/drivers/canbus/alias_mapping_listener.h
+@@ -108,6 +108,19 @@ extern "C" {
+          */
+     extern listener_alias_entry_t *AliasMappingListener_find_by_node_id(node_id_t node_id);
+ 
++        /**
++         * @brief Finds the table entry holding a given resolved alias.
++         *
++         * @details RX-path query: lets the CAN receive side fill in the
++         * Node ID of a message sent by a registered listener, so a train can skip that listener
++         * when it forwards the command.
++         *
++         * @param alias  12-bit CAN alias to look up.
++         *
++         * @return Pointer to the @ref listener_alias_entry_t, or NULL if alias is 0 or not found.
++         */
++    extern listener_alias_entry_t *AliasMappingListener_find_by_alias(uint16_t alias);
++
+         /**
+          * @brief Zeros all alias fields but preserves registered node_ids.
+          *
+diff --git a/src/drivers/canbus/alias_mapping_listener_Test.cxx b/src/drivers/canbus/alias_mapping_listener_Test.cxx
+index c8908635..e17300c8 100644
+--- a/src/drivers/canbus/alias_mapping_listener_Test.cxx
++++ b/src/drivers/canbus/alias_mapping_listener_Test.cxx
+@@ -429,6 +429,73 @@ TEST(AliasMappingListener, find_last_entry_in_full_table) {
+ 
+ }
+ 
++/*******************************************************************************
++ * Find By Alias Tests
++ ******************************************************************************/
++
++TEST(AliasMappingListener, find_by_alias_returns_resolved_entry) {
++
++    setup_test();
++
++    AliasMappingListener_register(TEST_NODE_ID_A);
++    AliasMappingListener_register(TEST_NODE_ID_B);
++    AliasMappingListener_set_alias(TEST_NODE_ID_A, TEST_ALIAS_A);
++    AliasMappingListener_set_alias(TEST_NODE_ID_B, TEST_ALIAS_B);
++
++    listener_alias_entry_t *entry = AliasMappingListener_find_by_alias(TEST_ALIAS_B);
++
++    EXPECT_NE(entry, nullptr);
++    EXPECT_EQ(entry->node_id, TEST_NODE_ID_B);
++    EXPECT_EQ(entry->alias, TEST_ALIAS_B);
++
++}
++
++TEST(AliasMappingListener, find_by_alias_returns_null_for_unknown_alias) {
++
++    setup_test();
++
++    AliasMappingListener_register(TEST_NODE_ID_A);
++    AliasMappingListener_set_alias(TEST_NODE_ID_A, TEST_ALIAS_A);
++
++    EXPECT_EQ(AliasMappingListener_find_by_alias(TEST_ALIAS_C), nullptr);
++
++}
++
++TEST(AliasMappingListener, find_by_alias_returns_null_for_zero_alias) {
++
++    setup_test();
++
++    // A registered entry whose alias is not resolved yet holds alias 0
++    AliasMappingListener_register(TEST_NODE_ID_A);
++
++    EXPECT_EQ(AliasMappingListener_find_by_alias(0), nullptr);
++
++}
++
++TEST(AliasMappingListener, find_by_alias_returns_null_after_unregister) {
++
++    setup_test();
++
++    AliasMappingListener_register(TEST_NODE_ID_A);
++    AliasMappingListener_set_alias(TEST_NODE_ID_A, TEST_ALIAS_A);
++    AliasMappingListener_unregister(TEST_NODE_ID_A);
++
++    EXPECT_EQ(AliasMappingListener_find_by_alias(TEST_ALIAS_A), nullptr);
++
++}
++
++TEST(AliasMappingListener, find_by_alias_returns_null_after_flush) {
++
++    setup_test();
++
++    AliasMappingListener_register(TEST_NODE_ID_A);
++    AliasMappingListener_set_alias(TEST_NODE_ID_A, TEST_ALIAS_A);
++    AliasMappingListener_flush_aliases();
++
++    EXPECT_EQ(AliasMappingListener_find_by_alias(TEST_ALIAS_A), nullptr);
++
++}
++
+ /*******************************************************************************
+  * Flush Aliases Tests (Global AME)
+  ******************************************************************************/
+diff --git a/src/drivers/canbus/can_config.c b/src/drivers/canbus/can_config.c
+index f63a486d..b8542b28 100644
+--- a/src/drivers/canbus/can_config.c
++++ b/src/drivers/canbus/can_config.c
+@@ -143,6 +143,7 @@ static void _build_rx_message_handler(void) {
+     _rx_msg.listener_set_alias = &AliasMappingListener_set_alias;
+     _rx_msg.listener_clear_alias_by_alias = &AliasMappingListener_clear_alias_by_alias;
+     _rx_msg.listener_flush_aliases = &AliasMappingListener_flush_aliases;
++    _rx_msg.listener_find_by_alias = &AliasMappingListener_find_by_alias;
+ #endif
+ 
+ }
+diff --git a/src/drivers/canbus/can_rx_message_handler.c b/src/drivers/canbus/can_rx_message_handler.c
+index 3f80085f..a0386759 100644
+--- a/src/drivers/canbus/can_rx_message_handler.c
++++ b/src/drivers/canbus/can_rx_message_handler.c
+@@ -67,6 +67,32 @@ void CanRxMessageHandler_initialize(const interface_can_rx_message_handler_t *in
+ 
+     _interface = (interface_can_rx_message_handler_t*) interface_can_frame_message_handler;
+ 
++}
++
++    /**
++     * @brief Fills in source_id when the sender is a registered train listener.
++     *
++     * @details On CAN a received message carries only the sender's
++     * alias, so source_id stays 0.  A train's listener forwarding skips the listener that sent
++     * the command by comparing Node IDs, so with source_id 0 it forwarded every command straight
++     * back to its sender (JMRI attaches itself as a listener of the train it drives).
++     */
++static void _fill_source_id_from_listener(openlcb_msg_t *msg) {
++
++    if (!_interface->listener_find_by_alias || msg->source_id != 0) {
++
++        return;
++
++    }
++
++    listener_alias_entry_t *entry = _interface->listener_find_by_alias(msg->source_alias);
++
++    if (entry) {
++
++        msg->source_id = entry->node_id;
++
++    }
++
+ }
+ 
+     /**
+@@ -264,6 +290,8 @@ void CanRxMessageHandler_last_frame(can_msg_t *can_msg, uint8_t offset) {
+ 
+     target_openlcb_msg->state.inprocess = false;
+ 
++    _fill_source_id_from_listener(target_openlcb_msg);
++
+     OpenLcbBufferList_release(target_openlcb_msg);
+     OpenLcbBufferFifo_push(target_openlcb_msg);
+ 
+@@ -286,6 +314,8 @@ void CanRxMessageHandler_single_frame(can_msg_t *can_msg, uint8_t offset, payloa
+ 
+     CanUtilities_append_can_payload_to_openlcb_payload(target_openlcb_msg, can_msg, offset);
+ 
++    _fill_source_id_from_listener(target_openlcb_msg);
++
+     OpenLcbBufferFifo_push(target_openlcb_msg); // Can not fail List is as large as the number of buffers
+ 
+ }
+diff --git a/src/drivers/canbus/can_rx_message_handler.h b/src/drivers/canbus/can_rx_message_handler.h
+index c8f30d42..6542eab8 100644
+--- a/src/drivers/canbus/can_rx_message_handler.h
++++ b/src/drivers/canbus/can_rx_message_handler.h
+@@ -122,6 +122,17 @@ extern "C" {
+          */
+         void (*listener_flush_aliases)(void);
+ 
++        /**
++         * @brief OPTIONAL. Find a registered listener by its resolved alias.
++         *
++         * @details Used to fill in the source Node ID of an incoming
++         * message whose sender is a registered train listener, so the train's listener
++         * forwarding can skip the sender.  NULL = feature not linked in.
++         *
++         * @note Typical: AliasMappingListener_find_by_alias.
++         */
++        listener_alias_entry_t *(*listener_find_by_alias)(uint16_t alias);
++
+     } interface_can_rx_message_handler_t;
+ 
+ 
+diff --git a/src/drivers/canbus/can_rx_message_handler_Test.cxx b/src/drivers/canbus/can_rx_message_handler_Test.cxx
+index e629f2ef..0c74008a 100644
+--- a/src/drivers/canbus/can_rx_message_handler_Test.cxx
++++ b/src/drivers/canbus/can_rx_message_handler_Test.cxx
+@@ -139,6 +139,27 @@ void _mock_listener_clear_alias_by_alias(uint16_t alias)
+ 
+ }
+ 
++    /** @brief Node ID and alias of the one listener _mock_listener_find_by_alias knows */
++#define KNOWN_LISTENER_NODE_ID 0x0A0B0C0D0E0FULL
++#define KNOWN_LISTENER_ALIAS   0x0567
++
++static listener_alias_entry_t _mock_listener_entry = { .node_id = KNOWN_LISTENER_NODE_ID, .alias = KNOWN_LISTENER_ALIAS, .verify_ticks = 0, .verify_pending = 0 };
++
++static bool listener_find_by_alias_called = false;
++
++    /** @brief Mock listener_find_by_alias that knows one resolved listener */
++listener_alias_entry_t *_mock_listener_find_by_alias(uint16_t alias)
++{
++    listener_find_by_alias_called = true;
++
++    if (alias == KNOWN_LISTENER_ALIAS)
++    {
++        return &_mock_listener_entry;
++    }
++
++    return nullptr;
++}
++
+ void _mock_listener_flush_aliases(void)
+ {
+ 
+@@ -171,6 +192,7 @@ const interface_can_rx_message_handler_t _can_rx_message_handler_interface_with_
+     .listener_set_alias = &_mock_listener_set_alias,
+     .listener_clear_alias_by_alias = &_mock_listener_clear_alias_by_alias,
+     .listener_flush_aliases = &_mock_listener_flush_aliases,
++    .listener_find_by_alias = &_mock_listener_find_by_alias,
+ };
+ 
+ /*******************************************************************************
+@@ -213,6 +235,7 @@ void _global_reset_variables(void)
+     listener_clear_alias_called = false;
+     listener_clear_alias_alias = 0;
+     listener_flush_aliases_called = false;
++    listener_find_by_alias_called = false;
+ }
+ 
+ // Helper: Count items in OpenLcbBufferList (API doesn't provide count())
+@@ -557,6 +580,114 @@ TEST(CanRxMessageHandler, last_frame)
+     _test_for_all_buffer_stores_empty();
+ }
+ 
++// Helper: receive one addressed Traction command from source_alias and return
++// the source_id the handler gave it
++node_id_t _single_frame_source_id(uint16_t source_alias)
++{
++    can_msg_t can_msg;
++    node_id_t source_id = 0xFFFFFFFFFFFFULL;
++
++    InternalNodeAliasTable_register(NODE_ALIAS_1, NODE_ID_1);
++
++    CanUtilities_load_can_message(&can_msg, 0x195EB000 | source_alias, 5,
++                                   NODE_ALIAS_1_HI, NODE_ALIAS_1_LO,
++                                   0x00, 0x00, 0x00, 0, 0, 0);
++
++    CanRxMessageHandler_single_frame(&can_msg, 2, BASIC);
++
++    EXPECT_EQ(OpenLcbBufferFifo_get_allocated_count(), 1);
++
++    openlcb_msg_t *openlcb_msg = OpenLcbBufferFifo_pop();
++    EXPECT_NE(openlcb_msg, nullptr);
++
++    if (openlcb_msg)
++    {
++        EXPECT_EQ(openlcb_msg->source_alias, source_alias);
++        source_id = openlcb_msg->source_id;
++        OpenLcbBufferStore_free_buffer(openlcb_msg);
++    }
++
++    return source_id;
++}
++
++TEST(CanRxMessageHandler, single_frame_from_listener_fills_source_id)
++{
++    _global_initialize_with_listeners();
++    _global_reset_variables();
++
++    EXPECT_EQ(_single_frame_source_id(KNOWN_LISTENER_ALIAS), KNOWN_LISTENER_NODE_ID);
++    EXPECT_TRUE(listener_find_by_alias_called);
++
++    _test_for_all_buffer_lists_empty();
++    _test_for_all_buffer_stores_empty();
++}
++
++TEST(CanRxMessageHandler, single_frame_not_from_listener_leaves_source_id)
++{
++    _global_initialize_with_listeners();
++    _global_reset_variables();
++
++    EXPECT_EQ(_single_frame_source_id(SOURCE_ALIAS), 0ULL);
++    EXPECT_TRUE(listener_find_by_alias_called);
++
++    _test_for_all_buffer_lists_empty();
++    _test_for_all_buffer_stores_empty();
++}
++
++TEST(CanRxMessageHandler, single_frame_without_listener_lookup_leaves_source_id)
++{
++    _global_initialize();
++    _global_reset_variables();
++
++    // listener_find_by_alias is NULL in this interface
++    EXPECT_EQ(_single_frame_source_id(KNOWN_LISTENER_ALIAS), 0ULL);
++    EXPECT_FALSE(listener_find_by_alias_called);
++
++    _test_for_all_buffer_lists_empty();
++    _test_for_all_buffer_stores_empty();
++}
++
++TEST(CanRxMessageHandler, last_frame_from_listener_fills_source_id)
++{
++    _global_initialize_with_listeners();
++    _global_reset_variables();
++
++    can_msg_t can_msg;
++    openlcb_msg_t *openlcb_msg;
++
++    InternalNodeAliasTable_register(NODE_ALIAS_1, NODE_ID_1);
++
++    // First frame
++    CanUtilities_load_can_message(&can_msg, 0x19C48000 | KNOWN_LISTENER_ALIAS, 8,
++                                   0x20 | NODE_ALIAS_1_HI, NODE_ALIAS_1_LO,
++                                   0x01, 0x02, 0x03, 0x04, 0x05, 0x06);
++    CanRxMessageHandler_first_frame(&can_msg, 2, DATAGRAM);
++
++    // Not looked up while the message is still being assembled
++    EXPECT_FALSE(listener_find_by_alias_called);
++
++    // Last frame
++    CanUtilities_load_can_message(&can_msg, 0x19C48000 | KNOWN_LISTENER_ALIAS, 8,
++                                   0x00 | NODE_ALIAS_1_HI, NODE_ALIAS_1_LO,
++                                   0x21, 0x22, 0x23, 0x24, 0x25, 0x26);
++    CanRxMessageHandler_last_frame(&can_msg, 2);
++
++    EXPECT_EQ(OpenLcbBufferFifo_get_allocated_count(), 1);
++
++    openlcb_msg = OpenLcbBufferFifo_pop();
++    EXPECT_NE(openlcb_msg, nullptr);
++
++    if (openlcb_msg)
++    {
++        EXPECT_EQ(openlcb_msg->source_id, KNOWN_LISTENER_NODE_ID);
++        EXPECT_EQ(openlcb_msg->payload_count, 12);
++        OpenLcbBufferStore_free_buffer(openlcb_msg);
++    }
++
++    _test_for_all_buffer_lists_empty();
++    _test_for_all_buffer_stores_empty();
++}
++
+ TEST(CanRxMessageHandler, datagram_sequence)
+ {
+     _global_initialize();
+-- 
+2.52.0.windows.1
+

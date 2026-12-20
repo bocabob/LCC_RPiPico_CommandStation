@@ -1,0 +1,100 @@
+From 1f9682f2f406abad97e4b49e26ede1fbad0ed4a1 Mon Sep 17 00:00:00 2001
+From: Bob <bocabobgamble@gmail.com>
+Date: Sat, 19 Sep 2026 11:49:58 -0400
+Subject: [PATCH 2/7] RailCom: keep a Channel 2 datagram that is followed by
+ ACK padding
+
+DccRailcomUtilities_decode_ch2() returns false as soon as it meets a byte
+that is not a data code word (ACK, NACK or invalid), throwing away a
+datagram it had already decoded. S-9.3.2 allows a decoder to fill the
+unused remainder of the 36-bit Channel 2 data channel with ACK
+("optionally, the data channel can be filled with ACK to 36 bits"), and
+real decoders do: a 2-byte POM reply arrives as <2 data bytes> 0x0F 0x0F
+0x0F 0x0F, which was rejected as a whole, so every POM reply from such a
+decoder was silently lost.
+
+Stop consuming bytes at the first ACK/NACK/invalid byte and decode what
+came before it. Fewer than two data bytes still fails, so an all-ACK or
+too-short window behaves as before.
+
+Seen with an ESU decoder answering POM verifies (CV9 -> AC E2 0F 0F 0F
+0F). New tests: ACK padding after a datagram, that captured POM reply, and
+an all-ACK window.
+
+Co-Authored-By: Claude Sonnet 5 <noreply@anthropic.com>
+---
+ src/dcc/dcc_railcom_utilities.c        |  9 ++++++-
+ src/dcc/dcc_railcom_utilities_Test.cxx | 37 ++++++++++++++++++++++++++
+ 2 files changed, 45 insertions(+), 1 deletion(-)
+
+diff --git a/src/dcc/dcc_railcom_utilities.c b/src/dcc/dcc_railcom_utilities.c
+index b6a5c06..272895b 100644
+--- a/src/dcc/dcc_railcom_utilities.c
++++ b/src/dcc/dcc_railcom_utilities.c
+@@ -230,7 +230,14 @@ bool DccRailcomUtilities_decode_ch2(const uint8_t *raw_bytes, uint8_t raw_count,
+ 
+         if (decoded_value >= 0x40) {
+ 
+-            return false;
++            /* ACK (0xFE), NACK (0xFD), or invalid (0xFF). S-9.3.2 lets a
++             * decoder fill the unused remainder of the 36-bit Channel 2 data
++             * channel with ACK, so a datagram shorter than the window is
++             * normally followed by ACK bytes. Stop consuming bytes here and
++             * decode whatever came before, instead of discarding an already-
++             * decoded valid datagram (e.g. a 2-byte POM reply) because ACK
++             * filler follows it. */
++            break;
+ 
+         }
+ 
+diff --git a/src/dcc/dcc_railcom_utilities_Test.cxx b/src/dcc/dcc_railcom_utilities_Test.cxx
+index 01f0a20..89d3c3d 100644
+--- a/src/dcc/dcc_railcom_utilities_Test.cxx
++++ b/src/dcc/dcc_railcom_utilities_Test.cxx
+@@ -215,6 +215,43 @@ TEST(DccRailcomUtilities, decode_ch2_invalid_byte) {
+ 
+ }
+ 
++TEST(DccRailcomUtilities, decode_ch2_ack_padding_after_datagram) {
++
++    dcc_railcom_datagram_t datagram;
++    /* 0x00, 0x01, then the rest of the 6-byte window filled with ACK */
++    uint8_t raw[] = { 0xAC, 0xAA, 0x0F, 0x0F, 0x0F, 0x0F };
++
++    EXPECT_TRUE(DccRailcomUtilities_decode_ch2(raw, 6, &datagram));
++    EXPECT_EQ(datagram.datagram_id, (uint8_t)0);
++    EXPECT_EQ(datagram.data[0], (uint8_t)0x01);
++    EXPECT_EQ(datagram.count, (uint8_t)1);
++    EXPECT_TRUE(datagram.valid);
++
++}
++
++TEST(DccRailcomUtilities, decode_ch2_pom_reply_from_real_decoder) {
++
++    dcc_railcom_datagram_t datagram;
++    /* Captured from a decoder answering a POM verify of a CV that holds 40
++     * (0x28): id 0, value 0x28, remaining window bytes ACK (0x0F). */
++    uint8_t raw[] = { 0xAC, 0xE2, 0x0F, 0x0F, 0x0F, 0x0F };
++
++    EXPECT_TRUE(DccRailcomUtilities_decode_ch2(raw, 6, &datagram));
++    EXPECT_EQ(datagram.datagram_id, (uint8_t)0);
++    EXPECT_EQ(datagram.data[0], (uint8_t)0x28);
++    EXPECT_EQ(datagram.count, (uint8_t)1);
++
++}
++
++TEST(DccRailcomUtilities, decode_ch2_all_ack_returns_false) {
++
++    dcc_railcom_datagram_t datagram;
++    uint8_t raw[] = { 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F };
++
++    EXPECT_FALSE(DccRailcomUtilities_decode_ch2(raw, 6, &datagram));
++
++}
++
+ // ============================================================================
+ // Encode table matches NMRA S-9.3.2 Table 2
+ // ============================================================================
+-- 
+2.52.0.windows.1
+

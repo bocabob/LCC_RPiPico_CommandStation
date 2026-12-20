@@ -1,0 +1,100 @@
+From ef9c5eacdb24217fa8c92529c627e0f4ebfc1f60 Mon Sep 17 00:00:00 2001
+From: Bob <bocabobgamble@gmail.com>
+Date: Sat, 19 Sep 2026 11:50:00 -0400
+Subject: [PATCH 3/7] Service mode detect: skip stages whose primitive is not
+ wired
+
+DccServiceModeTaskDetect calls the direct, paged, register and address
+probes unconditionally. dcc_config.c leaves a probe's function pointer NULL
+when the matching DCC_COMPILE_SERVICE_MODE_* flag is off, so with ADDRESS
+mode compiled out (a supported configuration) detection called a NULL
+pointer as soon as the paged/register stages had finished and fell through
+to the address stage.
+
+Skip any stage whose primitive pointer is NULL and advance to the next
+stage (or finish detection after the last one).
+
+Observed on hardware with ADDRESS mode compiled out: `detect` crashed the
+MCU (the DCC output froze repeating the last packet); with this change it
+completes normally. No new test is included (the task tests always wire all
+four probes).
+
+Co-Authored-By: Claude Sonnet 5 <noreply@anthropic.com>
+---
+ src/dcc/dcc_service_mode_task_detect.c | 35 ++++++++++++++++++++++++++
+ 1 file changed, 35 insertions(+)
+
+diff --git a/src/dcc/dcc_service_mode_task_detect.c b/src/dcc/dcc_service_mode_task_detect.c
+index 0a2ccf6..f6c8015 100644
+--- a/src/dcc/dcc_service_mode_task_detect.c
++++ b/src/dcc/dcc_service_mode_task_detect.c
+@@ -132,8 +132,17 @@ static void _begin_direct_read(void) {
+ 
+ }
+ 
++static void _begin_register(void); /* forward declaration for the skip-ahead below */
++
+ static void _begin_paged(void) {
+ 
++    if (!_context.interface->paged_verify) {
++
++        _begin_register(); /* Paged mode not compiled in; nothing to probe. */
++        return;
++
++    }
++
+     if (_context.value_known) {
+ 
+         _context.state = DCC_TASK_DETECT_STATE_PROBE_PAGED_VERIFY;
+@@ -159,8 +168,17 @@ static void _begin_paged(void) {
+ 
+ }
+ 
++static void _begin_address(void); /* forward declaration for the skip-ahead below */
++
+ static void _begin_register(void) {
+ 
++    if (!_context.interface->register_verify) {
++
++        _begin_address(); /* Register mode not compiled in; nothing to probe. */
++        return;
++
++    }
++
+     if (_context.value_known) {
+ 
+         _context.state = DCC_TASK_DETECT_STATE_PROBE_REGISTER_VERIFY;
+@@ -188,6 +206,13 @@ static void _begin_register(void) {
+ 
+ static void _begin_address(void) {
+ 
++    if (!_context.interface->address_verify) {
++
++        _finish(); /* Address-only mode not compiled in; detection is done. */
++        return;
++
++    }
++
+     _context.scan_value = 0;
+     _context.state = DCC_TASK_DETECT_STATE_PROBE_ADDRESS_SCAN;
+ 
+@@ -222,6 +247,16 @@ bool DccServiceModeTaskDetect_detect_mode(dcc_service_mode_task_on_detect_callba
+     _context.ack_result      = false;
+     _context.on_detect       = on_detect;
+ 
++    if (!_context.interface->direct_verify_bit) {
++
++        /* Direct mode not compiled in; skip straight to Paged. _begin_paged()
++         * sets its own state, and reports through on_detect if it in turn
++         * has to fail/skip further -- this call still counts as "started". */
++        _begin_paged();
++        return true;
++
++    }
++
+     _context.state           = DCC_TASK_DETECT_STATE_PROBE_DIRECT_0;
+ 
+     if (!_context.interface->direct_verify_bit(DCC_DETECT_CV, DCC_DETECT_BIT, false)) {
+-- 
+2.52.0.windows.1
+

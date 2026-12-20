@@ -1,0 +1,43 @@
+From 3311c5db8ef198dad6e987974116a7903e34949a Mon Sep 17 00:00:00 2001
+From: Bob <bocabobgamble@gmail.com>
+Date: Wed, 23 Sep 2026 12:57:40 -0400
+Subject: [PATCH 5/7] Fix load_cv_bit_pom's repeat_count too (missed in the
+ previous commit)
+
+Jim Kueneman's review of this PR: DccApplicationCommandStationPacket_load_cv_bit_pom()
+does not route through _cv_ops_common(), so the repeat_count 0 -> 1 fix
+there didn't reach it -- it sets its own repeat_count near the end of the
+function, which the previous commit missed. Same bug, same fix: a one-shot
+packet with repeat_count 0 is accepted into a scheduler slot but never
+selected for transmission (_select_one_shot() treats 0 as "nothing left to
+send"). The new tests this PR already added
+(DccPacketEncoder.cv_bit_ops_write_bit3_high,
+DccPacketEncoder.cv_bit_ops_verify_bit0_low) catch exactly this and should
+now pass.
+
+Co-Authored-By: Claude Sonnet 5 <noreply@anthropic.com>
+---
+ src/dcc/dcc_application_command_station_packet.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/src/dcc/dcc_application_command_station_packet.c b/src/dcc/dcc_application_command_station_packet.c
+index 22483d7..1674657 100644
+--- a/src/dcc/dcc_application_command_station_packet.c
++++ b/src/dcc/dcc_application_command_station_packet.c
+@@ -920,7 +920,12 @@ bool DccApplicationCommandStationPacket_load_cv_bit_pom(dcc_packet_t *packet, dc
+     _append_xor(packet);
+ 
+     packet->preamble_bits = DCC_PREAMBLE_BITS_OPS;
+-    packet->repeat_count = 0;
++    /* One-shot send: see _cv_ops_common()'s comment above -- this builder does
++     * not route through it (bit manipulation has its own instruction byte
++     * layout) and was missed when that fix landed there. Same bug, same fix:
++     * a CV bit write/verify built with repeat_count = 0 is accepted into a
++     * scheduler slot but never selected for transmission. */
++    packet->repeat_count = 1;
+ 
+     return true;
+ 
+-- 
+2.52.0.windows.1
+

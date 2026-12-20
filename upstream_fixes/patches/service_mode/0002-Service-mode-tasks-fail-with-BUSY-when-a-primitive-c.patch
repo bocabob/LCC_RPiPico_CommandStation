@@ -1,0 +1,621 @@
+From f26e8733ff53c63aae0ba5fdc8582ff9016e10b8 Mon Sep 17 00:00:00 2001
+From: Bob <bocabobgamble@gmail.com>
+Date: Sat, 19 Sep 2026 11:49:59 -0400
+Subject: [PATCH 2/7] Service mode tasks: fail with BUSY when a primitive
+ cannot start
+
+The task orchestrators (direct, paged, register, detect) call the
+primitives (verify_bit, verify_byte, write_byte, paged_verify,
+register_verify, ...) and ignore their bool result. The primitives return
+false without starting anything when the shared service-mode context is not
+idle (for example still in the post-reset phase of a previous operation).
+By then the task's state has already moved past IDLE, so nothing is queued,
+no completion callback ever arrives, the task is stuck for good and, because
+its state guard never sees IDLE again, every later call is rejected too.
+
+Check every primitive call:
+ - in the public entry points (read_cv, write_cv, read_bit, ...) put the
+   state back to IDLE and return false, like the existing guards do;
+ - on the advance/completion path complete the task with
+   DCC_SERVICE_MODE_BUSY through its callback;
+ - in detect, report BUSY through on_detect (new _fail() helper, same shape
+   as _finish()).
+
+Observed on hardware (RP2350, DRV8874 programming track): `detect` on a
+real decoder hung for 10-20 minutes with no output. With the checks it
+completes and reports the supported modes (direct, paged, register) within
+a few seconds, and CV reads return real values.
+
+Existing tests are unaffected: every primitive mock in the task tests
+returns true by default and none sets it to false. No new test is included.
+
+Co-Authored-By: Claude Sonnet 5 <noreply@anthropic.com>
+---
+ src/dcc/dcc_service_mode_task_detect.c   | 111 +++++++++++++++++++----
+ src/dcc/dcc_service_mode_task_direct.c   |  46 ++++++++--
+ src/dcc/dcc_service_mode_task_paged.c    |  56 ++++++++++--
+ src/dcc/dcc_service_mode_task_register.c |  70 ++++++++++++--
+ 4 files changed, 240 insertions(+), 43 deletions(-)
+
+diff --git a/src/dcc/dcc_service_mode_task_detect.c b/src/dcc/dcc_service_mode_task_detect.c
+index ab3ab53..0a2ccf6 100644
+--- a/src/dcc/dcc_service_mode_task_detect.c
++++ b/src/dcc/dcc_service_mode_task_detect.c
+@@ -29,13 +29,13 @@
+  *
+  * @details Determines ALL supported service modes, returned as a
+  * DCC_SERVICE_MODE_SUPPORTED_* bitmask:
+- *   1. Direct  — spec method (§E lines 95-99): two bit-verifies of CV#8 bit 7,
++ *   1. Direct  -- spec method (§E lines 95-99): two bit-verifies of CV#8 bit 7,
+  *      one with value 0 and one with value 1; ACK of either => Direct supported.
+  *      If supported, the remaining CV#8 bits are read so the byte value is known.
+- *   2. Paged   — if the CV#8 value is already known, a single verify; otherwise a
++ *   2. Paged   -- if the CV#8 value is already known, a single verify; otherwise a
+  *      0..255 scan of CV#8 (Manufacturer ID) that also learns the value.
+- *   3. Register — same as Paged, against register 8 (= CV#8 mfg ID).
+- *   4. Address-Only — separate 0..127 scan of CV#1 (cannot reach CV#8). NOT assumed
++ *   3. Register -- same as Paged, against register 8 (= CV#8 mfg ID).
++ *   4. Address-Only -- separate 0..127 scan of CV#1 (cannot reach CV#8). NOT assumed
+  *      to be universally supported (the spec mandates it for command stations, not
+  *      for every decoder).
+  * If no stage acknowledges, supported_modes == 0 and result is NO_ACK.
+@@ -50,7 +50,7 @@
+ 
+ #include <string.h>
+ 
+-/* CV#8 (Manufacturer ID) is a known-populated CV — the same one the spec uses
++/* CV#8 (Manufacturer ID) is a known-populated CV -- the same one the spec uses
+  * for Direct detection. Register 8 maps to CV#8 (Mobile) / CV#520 (Accessory). */
+ #define DCC_DETECT_CV          8u
+ #define DCC_DETECT_BIT         7u
+@@ -102,12 +102,33 @@ static void _finish(void) {
+ 
+ }
+ 
++/* Same shape as _finish(), but for a primitive call that failed to start --
++ * reports the given result (e.g. DCC_SERVICE_MODE_BUSY) instead of deriving
++ * SUCCESS/NO_ACK from supported_modes, and always resets to IDLE so a later
++ * detect_mode() call isn't permanently locked out. */
++static void _fail(dcc_service_mode_result_t result) {
++
++    _context.state = DCC_TASK_DETECT_STATE_IDLE;
++
++    if (_context.on_detect) {
++
++        _context.on_detect(result, _context.supported_modes);
++
++    }
++
++}
++
+ static void _begin_direct_read(void) {
+ 
+     /* CV#8 bit 7 already determined by detection; read bits 6..0 to complete the byte. */
+     _context.read_bit = DCC_DETECT_BIT - 1u;
+     _context.state = DCC_TASK_DETECT_STATE_READ_DIRECT;
+-    _context.interface->direct_verify_bit(DCC_DETECT_CV, _context.read_bit, true);
++
++    if (!_context.interface->direct_verify_bit(DCC_DETECT_CV, _context.read_bit, true)) {
++
++        _fail(DCC_SERVICE_MODE_BUSY);
++
++    }
+ 
+ }
+ 
+@@ -116,13 +137,23 @@ static void _begin_paged(void) {
+     if (_context.value_known) {
+ 
+         _context.state = DCC_TASK_DETECT_STATE_PROBE_PAGED_VERIFY;
+-        _context.interface->paged_verify(DCC_DETECT_CV, _context.value);
++
++        if (!_context.interface->paged_verify(DCC_DETECT_CV, _context.value)) {
++
++            _fail(DCC_SERVICE_MODE_BUSY);
++
++        }
+ 
+     } else {
+ 
+         _context.scan_value = 0;
+         _context.state = DCC_TASK_DETECT_STATE_PROBE_PAGED_SCAN;
+-        _context.interface->paged_verify(DCC_DETECT_CV, 0);
++
++        if (!_context.interface->paged_verify(DCC_DETECT_CV, 0)) {
++
++            _fail(DCC_SERVICE_MODE_BUSY);
++
++        }
+ 
+     }
+ 
+@@ -133,13 +164,23 @@ static void _begin_register(void) {
+     if (_context.value_known) {
+ 
+         _context.state = DCC_TASK_DETECT_STATE_PROBE_REGISTER_VERIFY;
+-        _context.interface->register_verify(DCC_DETECT_REGISTER, _context.value);
++
++        if (!_context.interface->register_verify(DCC_DETECT_REGISTER, _context.value)) {
++
++            _fail(DCC_SERVICE_MODE_BUSY);
++
++        }
+ 
+     } else {
+ 
+         _context.scan_value = 0;
+         _context.state = DCC_TASK_DETECT_STATE_PROBE_REGISTER_SCAN;
+-        _context.interface->register_verify(DCC_DETECT_REGISTER, 0);
++
++        if (!_context.interface->register_verify(DCC_DETECT_REGISTER, 0)) {
++
++            _fail(DCC_SERVICE_MODE_BUSY);
++
++        }
+ 
+     }
+ 
+@@ -149,7 +190,12 @@ static void _begin_address(void) {
+ 
+     _context.scan_value = 0;
+     _context.state = DCC_TASK_DETECT_STATE_PROBE_ADDRESS_SCAN;
+-    _context.interface->address_verify(0);
++
++    if (!_context.interface->address_verify(0)) {
++
++        _fail(DCC_SERVICE_MODE_BUSY);
++
++    }
+ 
+ }
+ 
+@@ -175,9 +221,15 @@ bool DccServiceModeTaskDetect_detect_mode(dcc_service_mode_task_on_detect_callba
+     _context.read_bit        = 0;
+     _context.ack_result      = false;
+     _context.on_detect       = on_detect;
++
+     _context.state           = DCC_TASK_DETECT_STATE_PROBE_DIRECT_0;
+ 
+-    _context.interface->direct_verify_bit(DCC_DETECT_CV, DCC_DETECT_BIT, false);
++    if (!_context.interface->direct_verify_bit(DCC_DETECT_CV, DCC_DETECT_BIT, false)) {
++
++        _context.state = DCC_TASK_DETECT_STATE_IDLE;
++        return false;
++
++    }
+ 
+     return true;
+ 
+@@ -202,7 +254,12 @@ void DccServiceModeTaskDetect_on_primitive_complete(dcc_service_mode_result_t re
+             } else {
+ 
+                 _context.state = DCC_TASK_DETECT_STATE_PROBE_DIRECT_1;
+-                _context.interface->direct_verify_bit(DCC_DETECT_CV, DCC_DETECT_BIT, true);
++
++                if (!_context.interface->direct_verify_bit(DCC_DETECT_CV, DCC_DETECT_BIT, true)) {
++
++                    _fail(DCC_SERVICE_MODE_BUSY);
++
++                }
+ 
+             }
+ 
+@@ -240,7 +297,12 @@ void DccServiceModeTaskDetect_on_primitive_complete(dcc_service_mode_result_t re
+             } else {
+ 
+                 _context.read_bit--;
+-                _context.interface->direct_verify_bit(DCC_DETECT_CV, _context.read_bit, true);
++
++                if (!_context.interface->direct_verify_bit(DCC_DETECT_CV, _context.read_bit, true)) {
++
++                    _fail(DCC_SERVICE_MODE_BUSY);
++
++                }
+ 
+             }
+ 
+@@ -274,7 +336,12 @@ void DccServiceModeTaskDetect_on_primitive_complete(dcc_service_mode_result_t re
+             } else {
+ 
+                 _context.scan_value++;
+-                _context.interface->paged_verify(DCC_DETECT_CV, _context.scan_value);
++
++                if (!_context.interface->paged_verify(DCC_DETECT_CV, _context.scan_value)) {
++
++                    _fail(DCC_SERVICE_MODE_BUSY);
++
++                }
+ 
+             }
+ 
+@@ -308,7 +375,12 @@ void DccServiceModeTaskDetect_on_primitive_complete(dcc_service_mode_result_t re
+             } else {
+ 
+                 _context.scan_value++;
+-                _context.interface->register_verify(DCC_DETECT_REGISTER, _context.scan_value);
++
++                if (!_context.interface->register_verify(DCC_DETECT_REGISTER, _context.scan_value)) {
++
++                    _fail(DCC_SERVICE_MODE_BUSY);
++
++                }
+ 
+             }
+ 
+@@ -328,7 +400,12 @@ void DccServiceModeTaskDetect_on_primitive_complete(dcc_service_mode_result_t re
+             } else {
+ 
+                 _context.scan_value++;
+-                _context.interface->address_verify(_context.scan_value);
++
++                if (!_context.interface->address_verify(_context.scan_value)) {
++
++                    _fail(DCC_SERVICE_MODE_BUSY);
++
++                }
+ 
+             }
+ 
+diff --git a/src/dcc/dcc_service_mode_task_direct.c b/src/dcc/dcc_service_mode_task_direct.c
+index 3db4a70..176e5aa 100644
+--- a/src/dcc/dcc_service_mode_task_direct.c
++++ b/src/dcc/dcc_service_mode_task_direct.c
+@@ -104,9 +104,9 @@ static void _advance_read_cv(void) {
+ 
+         _complete(DCC_SERVICE_MODE_SUCCESS, _context.value);
+ 
+-    } else {
++    } else if (!_context.interface->verify_bit(_context.cv, _context.bit, true)) {
+ 
+-        _context.interface->verify_bit(_context.cv, _context.bit, true);
++        _complete(DCC_SERVICE_MODE_BUSY, 0);
+ 
+     }
+ 
+@@ -117,7 +117,12 @@ static void _advance_write_cv(void) {
+     _context.current_step++;
+     _report_progress(DCC_TASK_PHASE_WRITE);
+     _context.state = DCC_TASK_DIRECT_STATE_WRITE_CV_VERIFY;
+-    _context.interface->verify_byte(_context.cv, _context.value);
++
++    if (!_context.interface->verify_byte(_context.cv, _context.value)) {
++
++        _complete(DCC_SERVICE_MODE_BUSY, 0);
++
++    }
+ 
+ }
+ 
+@@ -141,7 +146,12 @@ static void _advance_read_bit(void) {
+ static void _advance_write_bit(void) {
+ 
+     _context.state = DCC_TASK_DIRECT_STATE_WRITE_BIT_VERIFY;
+-    _context.interface->verify_bit(_context.cv, _context.bit, _context.bit_value);
++
++    if (!_context.interface->verify_bit(_context.cv, _context.bit, _context.bit_value)) {
++
++        _complete(DCC_SERVICE_MODE_BUSY, 0);
++
++    }
+ 
+ }
+ 
+@@ -183,7 +193,12 @@ bool DccServiceModeTaskDirect_read_cv(uint16_t cv, dcc_service_mode_task_on_comp
+     _context.on_progress  = on_progress;
+     _context.state        = DCC_TASK_DIRECT_STATE_READ_CV;
+ 
+-    _context.interface->verify_bit(cv, 0, true);
++    if (!_context.interface->verify_bit(cv, 0, true)) {
++
++        _context.state = DCC_TASK_DIRECT_STATE_IDLE;
++        return false;
++
++    }
+ 
+     return true;
+ 
+@@ -211,7 +226,12 @@ bool DccServiceModeTaskDirect_write_cv(uint16_t cv, uint8_t value, dcc_service_m
+     _context.on_progress  = on_progress;
+     _context.state        = DCC_TASK_DIRECT_STATE_WRITE_CV;
+ 
+-    _context.interface->write_byte(cv, value);
++    if (!_context.interface->write_byte(cv, value)) {
++
++        _context.state = DCC_TASK_DIRECT_STATE_IDLE;
++        return false;
++
++    }
+ 
+     return true;
+ 
+@@ -244,7 +264,12 @@ bool DccServiceModeTaskDirect_read_bit(uint16_t cv, uint8_t bit, dcc_service_mod
+     _context.on_progress  = on_progress;
+     _context.state        = DCC_TASK_DIRECT_STATE_READ_BIT;
+ 
+-    _context.interface->verify_bit(cv, bit, true);
++    if (!_context.interface->verify_bit(cv, bit, true)) {
++
++        _context.state = DCC_TASK_DIRECT_STATE_IDLE;
++        return false;
++
++    }
+ 
+     return true;
+ 
+@@ -278,7 +303,12 @@ bool DccServiceModeTaskDirect_write_bit(uint16_t cv, uint8_t bit, bool bit_value
+     _context.on_progress  = on_progress;
+     _context.state        = DCC_TASK_DIRECT_STATE_WRITE_BIT;
+ 
+-    _context.interface->write_bit(cv, bit, bit_value);
++    if (!_context.interface->write_bit(cv, bit, bit_value)) {
++
++        _context.state = DCC_TASK_DIRECT_STATE_IDLE;
++        return false;
++
++    }
+ 
+     return true;
+ 
+diff --git a/src/dcc/dcc_service_mode_task_paged.c b/src/dcc/dcc_service_mode_task_paged.c
+index 4c178b7..74c17a0 100644
+--- a/src/dcc/dcc_service_mode_task_paged.c
++++ b/src/dcc/dcc_service_mode_task_paged.c
+@@ -128,7 +128,12 @@ static void _advance_scan(dcc_task_paged_state_enum next_on_found) {
+ 
+             _context.value = modified;
+             _context.state = DCC_TASK_PAGED_STATE_WRITE_BIT_WRITE;
+-            _context.interface->paged_write(_context.cv, modified);
++
++            if (!_context.interface->paged_write(_context.cv, modified)) {
++
++                _complete(DCC_SERVICE_MODE_BUSY, 0);
++
++            }
+ 
+         }
+ 
+@@ -139,7 +144,12 @@ static void _advance_scan(dcc_task_paged_state_enum next_on_found) {
+     } else {
+ 
+         _context.scan_value++;
+-        _context.interface->paged_verify(_context.cv, _context.scan_value);
++
++        if (!_context.interface->paged_verify(_context.cv, _context.scan_value)) {
++
++            _complete(DCC_SERVICE_MODE_BUSY, 0);
++
++        }
+ 
+     }
+ 
+@@ -150,7 +160,12 @@ static void _advance_write_cv(void) {
+     _context.current_step++;
+     _report_progress(DCC_TASK_PHASE_WRITE);
+     _context.state = DCC_TASK_PAGED_STATE_WRITE_CV_VERIFY;
+-    _context.interface->paged_verify(_context.cv, _context.value);
++
++    if (!_context.interface->paged_verify(_context.cv, _context.value)) {
++
++        _complete(DCC_SERVICE_MODE_BUSY, 0);
++
++    }
+ 
+ }
+ 
+@@ -167,7 +182,12 @@ static void _advance_write_cv_verify(void) {
+ static void _advance_write_bit_write(void) {
+ 
+     _context.state = DCC_TASK_PAGED_STATE_WRITE_BIT_VERIFY;
+-    _context.interface->paged_verify(_context.cv, _context.value);
++
++    if (!_context.interface->paged_verify(_context.cv, _context.value)) {
++
++        _complete(DCC_SERVICE_MODE_BUSY, 0);
++
++    }
+ 
+ }
+ 
+@@ -208,7 +228,12 @@ bool DccServiceModeTaskPaged_read_cv(uint16_t cv, dcc_service_mode_task_on_compl
+     _context.on_progress  = on_progress;
+     _context.state        = DCC_TASK_PAGED_STATE_READ_CV;
+ 
+-    _context.interface->paged_verify(cv, 0);
++    if (!_context.interface->paged_verify(cv, 0)) {
++
++        _context.state = DCC_TASK_PAGED_STATE_IDLE;
++        return false;
++
++    }
+ 
+     return true;
+ 
+@@ -236,7 +261,12 @@ bool DccServiceModeTaskPaged_write_cv(uint16_t cv, uint8_t value, dcc_service_mo
+     _context.on_progress  = on_progress;
+     _context.state        = DCC_TASK_PAGED_STATE_WRITE_CV;
+ 
+-    _context.interface->paged_write(cv, value);
++    if (!_context.interface->paged_write(cv, value)) {
++
++        _context.state = DCC_TASK_PAGED_STATE_IDLE;
++        return false;
++
++    }
+ 
+     return true;
+ 
+@@ -271,7 +301,12 @@ bool DccServiceModeTaskPaged_read_bit(uint16_t cv, uint8_t bit, dcc_service_mode
+     _context.on_progress  = on_progress;
+     _context.state        = DCC_TASK_PAGED_STATE_READ_BIT_READ_BYTE;
+ 
+-    _context.interface->paged_verify(cv, 0);
++    if (!_context.interface->paged_verify(cv, 0)) {
++
++        _context.state = DCC_TASK_PAGED_STATE_IDLE;
++        return false;
++
++    }
+ 
+     return true;
+ 
+@@ -307,7 +342,12 @@ bool DccServiceModeTaskPaged_write_bit(uint16_t cv, uint8_t bit, bool bit_value,
+     _context.on_progress  = on_progress;
+     _context.state        = DCC_TASK_PAGED_STATE_WRITE_BIT_READ_BYTE;
+ 
+-    _context.interface->paged_verify(cv, 0);
++    if (!_context.interface->paged_verify(cv, 0)) {
++
++        _context.state = DCC_TASK_PAGED_STATE_IDLE;
++        return false;
++
++    }
+ 
+     return true;
+ 
+diff --git a/src/dcc/dcc_service_mode_task_register.c b/src/dcc/dcc_service_mode_task_register.c
+index 553716c..e92c678 100644
+--- a/src/dcc/dcc_service_mode_task_register.c
++++ b/src/dcc/dcc_service_mode_task_register.c
+@@ -149,7 +149,12 @@ static void _advance_scan(bool to_write_bit) {
+ 
+             _context.value = modified;
+             _context.state = DCC_TASK_REGISTER_STATE_WRITE_BIT_WRITE;
+-            _context.interface->register_write(_context.reg, modified);
++
++            if (!_context.interface->register_write(_context.reg, modified)) {
++
++                _complete(DCC_SERVICE_MODE_BUSY, 0);
++
++            }
+ 
+         } else if (_context.state == DCC_TASK_REGISTER_STATE_READ_BIT_READ_BYTE) {
+ 
+@@ -169,7 +174,12 @@ static void _advance_scan(bool to_write_bit) {
+     } else {
+ 
+         _context.scan_value++;
+-        _context.interface->register_verify(_context.reg, _context.scan_value);
++
++        if (!_context.interface->register_verify(_context.reg, _context.scan_value)) {
++
++            _complete(DCC_SERVICE_MODE_BUSY, 0);
++
++        }
+ 
+     }
+ 
+@@ -180,7 +190,12 @@ static void _advance_write_cv(void) {
+     _context.current_step++;
+     _report_progress(DCC_TASK_PHASE_WRITE);
+     _context.state = DCC_TASK_REGISTER_STATE_WRITE_CV_VERIFY;
+-    _context.interface->register_verify(_context.reg, _context.value);
++
++    if (!_context.interface->register_verify(_context.reg, _context.value)) {
++
++        _complete(DCC_SERVICE_MODE_BUSY, 0);
++
++    }
+ 
+ }
+ 
+@@ -197,7 +212,12 @@ static void _advance_write_cv_verify(void) {
+ static void _advance_write_bit_write(void) {
+ 
+     _context.state = DCC_TASK_REGISTER_STATE_WRITE_BIT_VERIFY;
+-    _context.interface->register_verify(_context.reg, _context.value);
++
++    if (!_context.interface->register_verify(_context.reg, _context.value)) {
++
++        _complete(DCC_SERVICE_MODE_BUSY, 0);
++
++    }
+ 
+ }
+ 
+@@ -248,7 +268,12 @@ bool DccServiceModeTaskRegister_read_cv(uint16_t cv, dcc_decoder_type_enum decod
+     _context.on_progress  = on_progress;
+     _context.state        = DCC_TASK_REGISTER_STATE_READ_CV;
+ 
+-    _context.interface->register_verify(reg, 0);
++    if (!_context.interface->register_verify(reg, 0)) {
++
++        _context.state = DCC_TASK_REGISTER_STATE_IDLE;
++        return false;
++
++    }
+ 
+     return true;
+ 
+@@ -279,7 +304,12 @@ bool DccServiceModeTaskRegister_write_cv(uint16_t cv, uint8_t value, dcc_decoder
+     _context.on_progress  = on_progress;
+     _context.state        = DCC_TASK_REGISTER_STATE_WRITE_CV;
+ 
+-    _context.interface->register_write(reg, value);
++    if (!_context.interface->register_write(reg, value)) {
++
++        _context.state = DCC_TASK_REGISTER_STATE_IDLE;
++        return false;
++
++    }
+ 
+     return true;
+ 
+@@ -317,7 +347,12 @@ bool DccServiceModeTaskRegister_read_bit(uint16_t cv, uint8_t bit, dcc_decoder_t
+     _context.on_progress  = on_progress;
+     _context.state        = DCC_TASK_REGISTER_STATE_READ_BIT_READ_BYTE;
+ 
+-    _context.interface->register_verify(reg, 0);
++    if (!_context.interface->register_verify(reg, 0)) {
++
++        _context.state = DCC_TASK_REGISTER_STATE_IDLE;
++        return false;
++
++    }
+ 
+     return true;
+ 
+@@ -356,7 +391,12 @@ bool DccServiceModeTaskRegister_write_bit(uint16_t cv, uint8_t bit, bool bit_val
+     _context.on_progress  = on_progress;
+     _context.state        = DCC_TASK_REGISTER_STATE_WRITE_BIT_READ_BYTE;
+ 
+-    _context.interface->register_verify(reg, 0);
++    if (!_context.interface->register_verify(reg, 0)) {
++
++        _context.state = DCC_TASK_REGISTER_STATE_IDLE;
++        return false;
++
++    }
+ 
+     return true;
+ 
+@@ -396,7 +436,12 @@ bool DccServiceModeTaskRegister_verify_value(uint16_t cv, uint8_t value, dcc_dec
+     _context.on_progress  = on_progress;
+     _context.state        = DCC_TASK_REGISTER_STATE_VERIFY_VALUE;
+ 
+-    _context.interface->register_verify(reg, value);
++    if (!_context.interface->register_verify(reg, value)) {
++
++        _context.state = DCC_TASK_REGISTER_STATE_IDLE;
++        return false;
++
++    }
+ 
+     return true;
+ 
+@@ -416,7 +461,12 @@ bool DccServiceModeTaskRegister_factory_reset(dcc_service_mode_task_on_complete_
+     _context.on_progress  = NULL;
+     _context.state        = DCC_TASK_REGISTER_STATE_FACTORY_RESET;
+ 
+-    _context.interface->register_write(8, 8);
++    if (!_context.interface->register_write(8, 8)) {
++
++        _context.state = DCC_TASK_REGISTER_STATE_IDLE;
++        return false;
++
++    }
+ 
+     return true;
+ 
+-- 
+2.52.0.windows.1
+

@@ -1,0 +1,1219 @@
+From ac1dbb68fffb6d7ca3033e74d9e9daf3dc2dba8a Mon Sep 17 00:00:00 2001
+From: Bob <bocabobgamble@gmail.com>
+Date: Sun, 20 Sep 2026 13:41:51 -0400
+Subject: [PATCH 1/2] Add DCC CV memory space (0xF8) with deferred replies
+
+Serve Memory Configuration address space 0xF8, in which one byte is one DCC
+configuration variable and the address is the CV number minus one. This is the
+space JMRI's OlcbProgrammer and OpenMRN's TractionCvSpace use for CV access:
+an ops-mode (POM) read or write goes to a train node, a service-mode
+(programming track) one to the node that produces the programming-track event.
+It is a convention between those two implementations; the Train Control
+standard defines only 0xF9 and 0xFA.
+
+Reading or writing a CV on a real decoder takes from tens of milliseconds to a
+few seconds and completes elsewhere (another task or core), and the datagram
+handler must not wait for it -- the main state machine handles one incoming
+message at a time, so waiting would stall the whole node. The new module lets
+the application hook answer at once (S_OK or an error code) or answer
+OPENLCB_DCC_CV_RESULT_PENDING and report the result later with
+OpenLcbApplicationDccCv_complete(handle, result, value). The library then
+builds and sends the reply datagram from OpenLcbConfig_run().
+
+- Opt-in: OPENLCB_COMPILE_DCC_CV (requires OPENLCB_COMPILE_MEMORY_CONFIGURATION)
+  and two optional openlcb_config_t hooks, dcc_cv_read / dcc_cv_write. With the
+  flag off nothing changes; the rest of the diff is additive (a space constant,
+  an address_space_dcc_cv field in node_parameters_t, two datagram interface
+  members with their dispatch cases, the read/write dispatchers, and the space
+  in Get Address Space Information).
+- New openlcb_application_dcc_cv.{c,h}: a small table of requests waiting for
+  the application (USER_DEFINED_DCC_CV_PENDING_COUNT, default 4) and the
+  request handlers wired in as the space's read/write request functions.
+- One CV (one byte) per request, as JMRI and OpenMRN send them; any other
+  length is answered with ERROR_PERMANENT_INVALID_ARGUMENTS.
+- If the application never completes a request, the library answers
+  ERROR_TEMPORARY_TIME_OUT after USER_DEFINED_DCC_CV_TIMEOUT_TICKS (default 80,
+  i.e. 8 s). JMRI's memory configuration service re-sends a request after 3 s
+  and gives up after three sends, so 8 s answers before it does. A request
+  identical to one still outstanding (JMRI's re-send) is absorbed rather than
+  starting a second operation; the single reply answers both.
+- The node-specific error codes JMRI understands for this space (0x2031 no
+  loco, 0x2032 verify failed, 0x2033 no RailCom, 0x2034 bad RailCom, 0x2035
+  programming track short, 0x1021 programming disabled) are provided as
+  OPENLCB_DCC_CV_ERROR_* constants.
+- The application must call OpenLcbApplicationDccCv_complete() from the same
+  context as OpenLcbConfig_run() (it takes no lock).
+
+Testing: compiled with arm-none-eabi-gcc -Wall -Wextra with the flag on and
+off, and as part of a full application build; no new warnings. Also exercised
+on hardware (an RP2350 command station node) with JMRI's OpenLCB programmer: CV
+reads and writes through the programming-track node (service mode) and to a
+locomotive's train node (ops mode, POM over RailCom). No unit tests are
+included.
+
+Co-Authored-By: Claude Sonnet 5 <noreply@anthropic.com>
+---
+ src/openlcb/openlcb_application_dcc_cv.c      | 504 ++++++++++++++++++
+ src/openlcb/openlcb_application_dcc_cv.h      | 252 +++++++++
+ src/openlcb/openlcb_config.c                  |  54 ++
+ src/openlcb/openlcb_config.h                  |  37 ++
+ src/openlcb/openlcb_defines.h                 |   3 +
+ src/openlcb/openlcb_types.h                   |   1 +
+ .../protocol_config_mem_operations_handler.c  |   4 +
+ .../protocol_config_mem_read_handler.c        |  12 +
+ .../protocol_config_mem_read_handler.h        |   9 +
+ .../protocol_config_mem_write_handler.c       |  12 +
+ .../protocol_config_mem_write_handler.h       |   9 +
+ src/openlcb/protocol_datagram_handler.c       |  12 +
+ src/openlcb/protocol_datagram_handler.h       |   4 +
+ 13 files changed, 913 insertions(+)
+ create mode 100644 src/openlcb/openlcb_application_dcc_cv.c
+ create mode 100644 src/openlcb/openlcb_application_dcc_cv.h
+
+diff --git a/src/openlcb/openlcb_application_dcc_cv.c b/src/openlcb/openlcb_application_dcc_cv.c
+new file mode 100644
+index 00000000..00245acf
+--- /dev/null
++++ b/src/openlcb/openlcb_application_dcc_cv.c
+@@ -0,0 +1,504 @@
++/** \copyright
++ * Copyright (c) 2026, Bob
++ * All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions are met:
++ *
++ *  - Redistributions of source code must retain the above copyright notice,
++ *    this list of conditions and the following disclaimer.
++ *
++ *  - Redistributions in binary form must reproduce the above copyright notice,
++ *    this list of conditions and the following disclaimer in the documentation
++ *    and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
++ * LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
++ * POSSIBILITY OF SUCH DAMAGE.
++ *
++ * @file openlcb_application_dcc_cv.c
++ * @brief DCC CV memory space (0xF8) with deferred replies.
++ *
++ * @details See openlcb_application_dcc_cv.h for the contract.  This file holds
++ * the small table of requests that are waiting for the application, the request
++ * handlers that fill it, and the run function that sends the replies.
++ *
++ * A request goes through these states:
++ *
++ *   FREE --request, hook says PENDING--> WAITING --complete() or timeout--> REPLY --sent--> FREE
++ *
++ * A request the hook answers at once never enters the table for longer than the
++ * hook call.
++ *
++ */
++
++#include "openlcb_application_dcc_cv.h"
++
++#ifdef OPENLCB_COMPILE_DCC_CV
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++#include "openlcb_defines.h"
++#include "openlcb_types.h"
++#include "openlcb_utilities.h"
++
++    /** @brief Slot life cycle. */
++typedef enum {
++
++    DCC_CV_SLOT_FREE = 0,   /**< Unused. */
++    DCC_CV_SLOT_WAITING,    /**< Hook answered PENDING; waiting for OpenLcbApplicationDccCv_complete() or the timeout. */
++    DCC_CV_SLOT_REPLY       /**< Result known; the reply datagram is waiting to go out. */
++
++} dcc_cv_slot_state_enum;
++
++    /** @brief One request that is waiting for the application, or for the bus. */
++typedef struct {
++
++    uint8_t state;                  /**< @ref dcc_cv_slot_state_enum. */
++    uint8_t sequence;               /**< Generation, 1..255; lets a stale handle be recognised. */
++    uint8_t tick;                   /**< Global tick when the slot entered its current state. */
++    bool is_write;                  /**< true = write request. */
++    uint8_t command;                /**< payload[1] of the request; the reply command is this plus the OK/FAIL offset. */
++    uint8_t value;                  /**< Write: the byte to write.  Read: the byte read, once the slot is in REPLY. */
++    uint16_t result;                /**< S_OK or an OpenLCB error code, once the slot is in REPLY. */
++    uint16_t requester_alias;       /**< Where the reply goes. */
++    node_id_t requester_id;
++    uint32_t address;               /**< CV number minus one, echoed in the reply. */
++    openlcb_node_t *node;           /**< The node that was addressed and will answer. */
++
++} dcc_cv_pending_t;
++
++static const interface_openlcb_application_dcc_cv_t *_interface;
++static dcc_cv_pending_t _pending[USER_DEFINED_DCC_CV_PENDING_COUNT];
++static uint8_t _sequence;
++static uint8_t _tick;
++
++    /**
++     * @brief Stores the interface and clears the pending table.
++     *
++     * @verbatim
++     * @param interface  Populated table; must remain valid for the life of the application.
++     * @endverbatim
++     */
++void OpenLcbApplicationDccCv_initialize(const interface_openlcb_application_dcc_cv_t *interface) {
++
++    _interface = interface;
++
++    memset(_pending, 0, sizeof(_pending));
++
++    _sequence = 0;
++    _tick = 0;
++
++}
++
++    /** @brief Returns the slot a handle refers to, or NULL if it is unknown or stale. */
++static dcc_cv_pending_t *_slot_from_handle(uint16_t handle) {
++
++    uint8_t index = (uint8_t) (handle & 0xFF);
++
++    if (index >= USER_DEFINED_DCC_CV_PENDING_COUNT) {
++
++        return NULL;
++
++    }
++
++    dcc_cv_pending_t *slot = &_pending[index];
++
++    if (slot->state == DCC_CV_SLOT_FREE || slot->sequence != (uint8_t) (handle >> 8)) {
++
++        return NULL;
++
++    }
++
++    return slot;
++
++}
++
++    /**
++     * @brief True if an identical request from the same requester is already outstanding.
++     *
++     * @details A requester that has waited about three seconds sends the request again.
++     * That must not start a second operation on the track; the reply to the first
++     * one answers both.
++     */
++static bool _is_duplicate(openlcb_node_t *node, openlcb_msg_t *request, bool is_write, uint32_t address, uint8_t value) {
++
++    for (uint8_t i = 0; i < USER_DEFINED_DCC_CV_PENDING_COUNT; i++) {
++
++        const dcc_cv_pending_t *slot = &_pending[i];
++
++        if (slot->state != DCC_CV_SLOT_FREE &&
++                slot->node == node &&
++                slot->requester_alias == request->source_alias &&
++                slot->is_write == is_write &&
++                slot->address == address &&
++                (!is_write || slot->value == value)) {
++
++            return true;
++
++        }
++
++    }
++
++    return false;
++
++}
++
++    /**
++     * @brief Takes a free slot for a request and returns its handle in *handle.
++     *
++     * @return The slot, in WAITING, or NULL if the table is full.
++     */
++static dcc_cv_pending_t *_accept(openlcb_statemachine_info_t *statemachine_info, bool is_write, uint32_t address, uint8_t value, uint16_t *handle) {
++
++    openlcb_msg_t *request = statemachine_info->incoming_msg_info.msg_ptr;
++
++    for (uint8_t i = 0; i < USER_DEFINED_DCC_CV_PENDING_COUNT; i++) {
++
++        dcc_cv_pending_t *slot = &_pending[i];
++
++        if (slot->state != DCC_CV_SLOT_FREE) {
++
++            continue;
++
++        }
++
++        _sequence++;
++
++        if (_sequence == 0) {
++
++            _sequence = 1;  // 0 is never issued, so a handle of 0 is always stale
++
++        }
++
++        slot->state = DCC_CV_SLOT_WAITING;
++        slot->sequence = _sequence;
++        slot->tick = statemachine_info->current_tick;
++        slot->is_write = is_write;
++        slot->command = *request->payload[1];
++        slot->value = value;
++        slot->result = S_OK;
++        slot->requester_alias = request->source_alias;
++        slot->requester_id = request->source_id;
++        slot->address = address;
++        slot->node = statemachine_info->openlcb_node;
++
++        *handle = (uint16_t) (((uint16_t) slot->sequence << 8) | i);
++
++        return slot;
++
++    }
++
++    return NULL;
++
++}
++
++    /** @brief Loads a Read Reply OK into the state machine's outgoing message. */
++static void _load_read_ok(openlcb_statemachine_info_t *statemachine_info, config_mem_read_request_info_t *config_mem_read_request_info, uint8_t value) {
++
++    OpenLcbUtilities_load_config_mem_reply_read_ok_message_header(statemachine_info, config_mem_read_request_info);
++
++    OpenLcbUtilities_copy_byte_to_openlcb_payload(
++            statemachine_info->outgoing_msg_info.msg_ptr,
++            value,
++            config_mem_read_request_info->data_start);
++
++    statemachine_info->outgoing_msg_info.valid = true;
++
++}
++
++    /** @brief Loads a Read Reply Fail into the state machine's outgoing message. */
++static void _load_read_fail(openlcb_statemachine_info_t *statemachine_info, config_mem_read_request_info_t *config_mem_read_request_info, uint16_t error_code) {
++
++    OpenLcbUtilities_load_config_mem_reply_read_fail_message_header(statemachine_info, config_mem_read_request_info, error_code);
++
++    statemachine_info->outgoing_msg_info.valid = true;
++
++}
++
++    /**
++     * @brief Read request function for space 0xF8.
++     *
++     * @details Algorithm:
++     * -# Reject anything but a one-byte read
++     * -# Absorb a request identical to one already outstanding
++     * -# Take a slot (none free: temporary error, the requester will retry)
++     * -# Call the application hook
++     * -# PENDING: keep the slot and send no reply now.  Otherwise free the slot and
++     *    load the reply.
++     */
++void OpenLcbApplicationDccCv_handle_read_request(openlcb_statemachine_info_t *statemachine_info, config_mem_read_request_info_t *config_mem_read_request_info) {
++
++    uint8_t value = 0;
++    uint16_t handle = 0;
++    uint16_t result;
++    dcc_cv_pending_t *slot;
++
++    if (config_mem_read_request_info->bytes != 1) {
++
++        _load_read_fail(statemachine_info, config_mem_read_request_info, ERROR_PERMANENT_INVALID_ARGUMENTS);
++
++        return;
++
++    }
++
++    if (_is_duplicate(statemachine_info->openlcb_node, statemachine_info->incoming_msg_info.msg_ptr, false, config_mem_read_request_info->address, 0)) {
++
++        return;
++
++    }
++
++    slot = _accept(statemachine_info, false, config_mem_read_request_info->address, 0, &handle);
++
++    if (!slot) {
++
++        _load_read_fail(statemachine_info, config_mem_read_request_info, ERROR_TEMPORARY_BUFFER_UNAVAILABLE);
++
++        return;
++
++    }
++
++    result = _interface->dcc_cv_read(statemachine_info->openlcb_node, config_mem_read_request_info->address, &value, handle);
++
++    if (result == OPENLCB_DCC_CV_RESULT_PENDING) {
++
++        return;  // the hook may already have completed it; either way run() takes it from here
++
++    }
++
++    slot->state = DCC_CV_SLOT_FREE;
++
++    if (result == S_OK) {
++
++        _load_read_ok(statemachine_info, config_mem_read_request_info, value);
++
++    } else {
++
++        _load_read_fail(statemachine_info, config_mem_read_request_info, result);
++
++    }
++
++}
++
++    /** @brief Loads a Write Reply OK into the state machine's outgoing message. */
++static void _load_write_ok(openlcb_statemachine_info_t *statemachine_info, config_mem_write_request_info_t *config_mem_write_request_info) {
++
++    OpenLcbUtilities_load_config_mem_reply_write_ok_message_header(statemachine_info, config_mem_write_request_info);
++
++    statemachine_info->outgoing_msg_info.valid = true;
++
++}
++
++    /** @brief Loads a Write Reply Fail into the state machine's outgoing message. */
++static void _load_write_fail(openlcb_statemachine_info_t *statemachine_info, config_mem_write_request_info_t *config_mem_write_request_info, uint16_t error_code) {
++
++    OpenLcbUtilities_load_config_mem_reply_write_fail_message_header(statemachine_info, config_mem_write_request_info, error_code);
++
++    statemachine_info->outgoing_msg_info.valid = true;
++
++}
++
++    /**
++     * @brief Write request function for space 0xF8.  Same shape as the read request.
++     */
++void OpenLcbApplicationDccCv_handle_write_request(openlcb_statemachine_info_t *statemachine_info, config_mem_write_request_info_t *config_mem_write_request_info) {
++
++    uint8_t value;
++    uint16_t handle = 0;
++    uint16_t result;
++    dcc_cv_pending_t *slot;
++
++    if (config_mem_write_request_info->bytes != 1) {
++
++        _load_write_fail(statemachine_info, config_mem_write_request_info, ERROR_PERMANENT_INVALID_ARGUMENTS);
++
++        return;
++
++    }
++
++    value = (*config_mem_write_request_info->write_buffer)[0];
++
++    if (_is_duplicate(statemachine_info->openlcb_node, statemachine_info->incoming_msg_info.msg_ptr, true, config_mem_write_request_info->address, value)) {
++
++        return;
++
++    }
++
++    slot = _accept(statemachine_info, true, config_mem_write_request_info->address, value, &handle);
++
++    if (!slot) {
++
++        _load_write_fail(statemachine_info, config_mem_write_request_info, ERROR_TEMPORARY_BUFFER_UNAVAILABLE);
++
++        return;
++
++    }
++
++    result = _interface->dcc_cv_write(statemachine_info->openlcb_node, config_mem_write_request_info->address, value, handle);
++
++    if (result == OPENLCB_DCC_CV_RESULT_PENDING) {
++
++        return;
++
++    }
++
++    slot->state = DCC_CV_SLOT_FREE;
++
++    if (result == S_OK) {
++
++        _load_write_ok(statemachine_info, config_mem_write_request_info);
++
++    } else {
++
++        _load_write_fail(statemachine_info, config_mem_write_request_info, result);
++
++    }
++
++}
++
++    /**
++     * @brief Records the result of a deferred request; run() sends the reply.
++     *
++     * @verbatim
++     * @param handle  Handle the hook was given.
++     * @param result  S_OK or an OpenLCB error code.
++     * @param value   The byte read, for a successful read.
++     * @endverbatim
++     *
++     * @return true if recorded, false if the handle is stale or unknown.
++     */
++bool OpenLcbApplicationDccCv_complete(uint16_t handle, uint16_t result, uint8_t value) {
++
++    dcc_cv_pending_t *slot = _slot_from_handle(handle);
++
++    if (!slot || slot->state != DCC_CV_SLOT_WAITING || result == OPENLCB_DCC_CV_RESULT_PENDING) {
++
++        return false;
++
++    }
++
++    slot->result = result;
++
++    if (!slot->is_write) {
++
++        slot->value = value;
++
++    }
++
++    slot->tick = _tick;
++    slot->state = DCC_CV_SLOT_REPLY;
++
++    return true;
++
++}
++
++    /**
++     * @brief Builds the reply datagram for a slot and hands it to the bus.
++     *
++     * @details The reply mirrors what the datagram handler would have built:
++     * command = request command + 0x10 (OK) or + 0x18 (fail), the address, the
++     * space byte, then the data byte (read OK) or the error code (fail).  The
++     * request always used the space-in-byte-6 form, because 0xF8 cannot be
++     * expressed in the command byte.
++     *
++     * @return true if the message was accepted for transmission.
++     */
++static bool _send_reply(const dcc_cv_pending_t *slot) {
++
++    openlcb_msg_t msg = {0};
++    payload_datagram_t payload;
++    bool ok = (slot->result == S_OK);
++
++    msg.payload = (openlcb_payload_t *) &payload;
++    msg.payload_type = DATAGRAM;
++
++    OpenLcbUtilities_load_openlcb_message(
++            &msg,
++            slot->node->alias,
++            slot->node->id,
++            slot->requester_alias,
++            slot->requester_id,
++            MTI_DATAGRAM);
++
++    OpenLcbUtilities_copy_byte_to_openlcb_payload(&msg, CONFIG_MEM_CONFIGURATION, 0);
++
++    OpenLcbUtilities_copy_byte_to_openlcb_payload(
++            &msg,
++            (uint8_t) (slot->command + (ok ? CONFIG_MEM_REPLY_OK_OFFSET : CONFIG_MEM_REPLY_FAIL_OFFSET)),
++            1);
++
++    OpenLcbUtilities_copy_dword_to_openlcb_payload(&msg, slot->address, 2);
++    OpenLcbUtilities_copy_byte_to_openlcb_payload(&msg, CONFIG_MEM_SPACE_DCC_CV, 6);
++
++    if (!ok) {
++
++        OpenLcbUtilities_copy_word_to_openlcb_payload(&msg, slot->result, 7);
++
++    } else if (!slot->is_write) {
++
++        OpenLcbUtilities_copy_byte_to_openlcb_payload(&msg, slot->value, 7);
++
++    }
++
++    return _interface->send_openlcb_msg(&msg);
++
++}
++
++    /**
++     * @brief Sends finished replies and times out requests the application never completed.
++     *
++     * @details Algorithm, per slot:
++     * -# WAITING for longer than USER_DEFINED_DCC_CV_TIMEOUT_TICKS: result becomes
++     *    ERROR_TEMPORARY_TIME_OUT and the slot moves to REPLY
++     * -# REPLY: try to send; free the slot once sent, or once it has been stuck for
++     *    longer than the timeout (the bus is not taking traffic and the requester has
++     *    given up by now)
++     *
++     * @verbatim
++     * @param current_tick  Global 100 ms tick.
++     * @endverbatim
++     */
++void OpenLcbApplicationDccCv_run(uint8_t current_tick) {
++
++    _tick = current_tick;
++
++    for (uint8_t i = 0; i < USER_DEFINED_DCC_CV_PENDING_COUNT; i++) {
++
++        dcc_cv_pending_t *slot = &_pending[i];
++        uint8_t elapsed = (uint8_t) (current_tick - slot->tick);
++
++        if (slot->state == DCC_CV_SLOT_WAITING && elapsed >= USER_DEFINED_DCC_CV_TIMEOUT_TICKS) {
++
++            slot->result = ERROR_TEMPORARY_TIME_OUT;
++            slot->tick = current_tick;
++            slot->state = DCC_CV_SLOT_REPLY;
++            elapsed = 0;
++
++        }
++
++        if (slot->state == DCC_CV_SLOT_REPLY) {
++
++            if (_send_reply(slot) || elapsed >= USER_DEFINED_DCC_CV_TIMEOUT_TICKS) {
++
++                slot->state = DCC_CV_SLOT_FREE;
++
++            }
++
++        }
++
++    }
++
++}
++
++#endif /* OPENLCB_COMPILE_DCC_CV */
+diff --git a/src/openlcb/openlcb_application_dcc_cv.h b/src/openlcb/openlcb_application_dcc_cv.h
+new file mode 100644
+index 00000000..1d0c36ee
+--- /dev/null
++++ b/src/openlcb/openlcb_application_dcc_cv.h
+@@ -0,0 +1,252 @@
++/** \copyright
++ * Copyright (c) 2026, Bob
++ * All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions are met:
++ *
++ *  - Redistributions of source code must retain the above copyright notice,
++ *    this list of conditions and the following disclaimer.
++ *
++ *  - Redistributions in binary form must reproduce the above copyright notice,
++ *    this list of conditions and the following disclaimer in the documentation
++ *    and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
++ * LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
++ * POSSIBILITY OF SUCH DAMAGE.
++ *
++ * @file openlcb_application_dcc_cv.h
++ * @brief DCC CV memory space (0xF8) with deferred replies.
++ *
++ * @details Serves Memory Configuration space 0xF8, in which one byte is one DCC
++ * configuration variable and the address is the CV number minus one.  This is the
++ * space JMRI's OpenLCB programmer and OpenMRN's TractionCvSpace use for CV access:
++ * an ops-mode (POM) read or write goes to a train node, a service-mode
++ * (programming track) read or write goes to the node that produces the
++ * "programming track" event.  It is a convention between those two
++ * implementations; the adopted Train Control standard defines only 0xF9 and 0xFA.
++ *
++ * Reading or writing a CV on a real decoder takes from tens of milliseconds to a
++ * few seconds and finishes on some other task or core, so this module does not
++ * ask the application to answer inside the datagram handler.  The request
++ * handlers below (wired in as the space's read/write request functions) call an
++ * application hook that answers in one of three ways:
++ *
++ * - S_OK: done, the reply goes out through the normal state machine path;
++ * - an OpenLCB error code: failed, same path;
++ * - OPENLCB_DCC_CV_RESULT_PENDING: not done yet.  The library remembers who asked,
++ *   sends nothing, and the application later calls
++ *   OpenLcbApplicationDccCv_complete() with the handle it was given.  The library
++ *   then builds and sends the reply datagram from OpenLcbConfig_run().  If the
++ *   application never completes, the library answers ERROR_TEMPORARY_TIME_OUT
++ *   itself after USER_DEFINED_DCC_CV_TIMEOUT_TICKS.
++ *
++ * The datagram handler has already acknowledged the request with Datagram
++ * Received OK (Reply Pending) before the hook runs, exactly as for every other
++ * space, so the requester is waiting for a reply datagram.
++ *
++ * Contexts: the hooks run inside OpenLcbConfig_run(); OpenLcbApplicationDccCv_complete()
++ * must be called from the same context (it takes no lock).  If the CV work runs on
++ * another task or core, pass the result back to the main loop and call complete()
++ * there.
++ *
++ * Limits: one CV (one byte) per request, as JMRI and OpenMRN send them; a request
++ * for any other length is answered with ERROR_PERMANENT_INVALID_ARGUMENTS.
++ *
++ * Timing: JMRI's memory configuration service re-sends a request that has had no
++ * reply for 3 seconds, up to three sends in all, and then fails it.  An identical
++ * request that arrives while the first is still outstanding is therefore absorbed
++ * (no second operation is started) and the one reply answers both.  The default
++ * USER_DEFINED_DCC_CV_TIMEOUT_TICKS of 8 seconds makes the library's own timeout
++ * reply land before the third try runs out.  Leave the configuration-memory
++ * "delayed reply time" hooks unset for this space: with no time advertised JMRI
++ * uses its 3 second default, and it does not act sensibly on a non-zero one.
++ *
++ * Enabled with OPENLCB_COMPILE_DCC_CV (requires OPENLCB_COMPILE_MEMORY_CONFIGURATION).
++ *
++ *
++ * @see protocol_config_mem_read_handler.h
++ * @see protocol_config_mem_write_handler.h
++ */
++
++// This is a guard condition so that contents of this file are not included
++// more than once.
++#ifndef __OPENLCB_OPENLCB_APPLICATION_DCC_CV__
++#define __OPENLCB_OPENLCB_APPLICATION_DCC_CV__
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#include "openlcb_types.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif /* __cplusplus */
++
++#ifdef OPENLCB_COMPILE_DCC_CV
++
++    /** @brief How many requests can be waiting for their result at the same time. */
++#ifndef USER_DEFINED_DCC_CV_PENDING_COUNT
++#define USER_DEFINED_DCC_CV_PENDING_COUNT 4
++#endif
++
++    /**
++     * @brief How long (in 100 ms ticks) the application has to complete a request.
++     *
++     * @details After this the library answers ERROR_TEMPORARY_TIME_OUT.  It also
++     * bounds how long a finished reply is kept if the bus will not take it.
++     * Must be at most 200 (the tick counter is 8 bits).
++     */
++#ifndef USER_DEFINED_DCC_CV_TIMEOUT_TICKS
++#define USER_DEFINED_DCC_CV_TIMEOUT_TICKS 80
++#endif
++
++#if USER_DEFINED_DCC_CV_PENDING_COUNT < 1 || USER_DEFINED_DCC_CV_PENDING_COUNT > 255
++#error "USER_DEFINED_DCC_CV_PENDING_COUNT must be 1..255"
++#endif
++
++#if USER_DEFINED_DCC_CV_TIMEOUT_TICKS < 1 || USER_DEFINED_DCC_CV_TIMEOUT_TICKS > 200
++#error "USER_DEFINED_DCC_CV_TIMEOUT_TICKS must be 1..200"
++#endif
++
++    /**
++     * @brief Hook return value meaning "the result will be reported later with
++     *        OpenLcbApplicationDccCv_complete()".  Not an OpenLCB error code.
++     */
++#define OPENLCB_DCC_CV_RESULT_PENDING 0xFFFF
++
++    /**
++     * @defgroup dcc_cv_errors Error codes JMRI's OpenLCB programmer understands
++     * @brief Node-specific codes used with space 0xF8 (JMRI OlcbProgrammer, OpenMRN).
++     * @{
++     */
++
++        /** @brief Service mode: no locomotive detected.  POM: the locomotive is not on the track. */
++#define OPENLCB_DCC_CV_ERROR_NO_LOCO 0x2031
++
++        /** @brief The verify that follows a write got no acknowledgement. */
++#define OPENLCB_DCC_CV_ERROR_VERIFY_FAILED 0x2032
++
++        /** @brief POM: the locomotive never answered on RailCom.  (JMRI treats this as success for a POM write.) */
++#define OPENLCB_DCC_CV_ERROR_NO_RAILCOM 0x2033
++
++        /** @brief POM: only garbage came back on RailCom. */
++#define OPENLCB_DCC_CV_ERROR_INVALID_RESPONSE 0x2034
++
++        /** @brief Service mode: short circuit on the programming track. */
++#define OPENLCB_DCC_CV_ERROR_PROGRAMMING_SHORT 0x2035
++
++        /** @brief Programming is disabled. */
++#define OPENLCB_DCC_CV_ERROR_PROGRAMMING_DISABLED 0x1021
++
++    /** @} */ // end of dcc_cv_errors
++
++        /**
++         * @brief Application hook: read one CV.
++         *
++         * @param openlcb_node  The node that was addressed (a train node for ops mode).
++         * @param cv_address    CV number minus one.
++         * @param value         Where to store the byte when returning S_OK.
++         * @param handle        Pass to OpenLcbApplicationDccCv_complete() when returning
++         *                      OPENLCB_DCC_CV_RESULT_PENDING.  Meaningless otherwise.
++         *
++         * @return S_OK (result in *value), OPENLCB_DCC_CV_RESULT_PENDING, or an OpenLCB
++         *         error code (0x1xxx permanent, 0x2xxx temporary; see @ref dcc_cv_errors).
++         *
++         * @warning Must not block.
++         */
++    typedef uint16_t (*dcc_cv_read_func_t)(openlcb_node_t *openlcb_node, uint32_t cv_address, uint8_t *value, uint16_t handle);
++
++        /**
++         * @brief Application hook: write one CV.
++         *
++         * @param openlcb_node  The node that was addressed.
++         * @param cv_address    CV number minus one.
++         * @param value         The byte to write.
++         * @param handle        As for @ref dcc_cv_read_func_t.
++         *
++         * @return S_OK, OPENLCB_DCC_CV_RESULT_PENDING, or an OpenLCB error code.
++         *
++         * @warning Must not block.
++         */
++    typedef uint16_t (*dcc_cv_write_func_t)(openlcb_node_t *openlcb_node, uint32_t cv_address, uint8_t value, uint16_t handle);
++
++        /** @brief Dependency-injection table; filled by OpenLcbConfig_initialize(). */
++    typedef struct {
++
++            /** @brief Sends a message to the bus.  Set by the library. */
++        bool (*send_openlcb_msg)(openlcb_msg_t *openlcb_msg);
++
++            /** @brief Application read hook.  NULL = reads are not served. */
++        dcc_cv_read_func_t dcc_cv_read;
++
++            /** @brief Application write hook.  NULL = writes are not served. */
++        dcc_cv_write_func_t dcc_cv_write;
++
++    } interface_openlcb_application_dcc_cv_t;
++
++        /**
++         * @brief Stores the interface and clears the pending table.  Called by OpenLcbConfig_initialize().
++         *
++         * @param interface  Pointer to @ref interface_openlcb_application_dcc_cv_t (must remain valid).
++         */
++    extern void OpenLcbApplicationDccCv_initialize(const interface_openlcb_application_dcc_cv_t *interface);
++
++        /**
++         * @brief Read request function for space 0xF8 (wired as read_request_dcc_cv).
++         *
++         * @param statemachine_info             Context; the reply is loaded into its outgoing message
++         *                                      unless the request is deferred.
++         * @param config_mem_read_request_info  Parsed request.
++         */
++    extern void OpenLcbApplicationDccCv_handle_read_request(openlcb_statemachine_info_t *statemachine_info, config_mem_read_request_info_t *config_mem_read_request_info);
++
++        /**
++         * @brief Write request function for space 0xF8 (wired as write_request_dcc_cv).
++         *
++         * @param statemachine_info              Context.
++         * @param config_mem_write_request_info  Parsed request.
++         */
++    extern void OpenLcbApplicationDccCv_handle_write_request(openlcb_statemachine_info_t *statemachine_info, config_mem_write_request_info_t *config_mem_write_request_info);
++
++        /**
++         * @brief Reports the result of a request an application hook answered with
++         *        OPENLCB_DCC_CV_RESULT_PENDING.
++         *
++         * @details The reply datagram is sent from OpenLcbConfig_run(), not from here.
++         * Call from the same context as OpenLcbConfig_run().
++         *
++         * @param handle  The handle the hook was given.
++         * @param result  S_OK, or an OpenLCB error code.  OPENLCB_DCC_CV_RESULT_PENDING is rejected.
++         * @param value   For a read that succeeded, the byte read.  Ignored otherwise.
++         *
++         * @return true if the result was recorded; false if the handle is stale (the request already
++         *         timed out or was answered) or unknown.
++         */
++    extern bool OpenLcbApplicationDccCv_complete(uint16_t handle, uint16_t result, uint8_t value);
++
++        /**
++         * @brief Sends finished replies and times out requests the application never completed.
++         *
++         * @details Called by OpenLcbConfig_run() through the periodic services.
++         *
++         * @param current_tick  Global 100 ms tick.
++         */
++    extern void OpenLcbApplicationDccCv_run(uint8_t current_tick);
++
++#endif /* OPENLCB_COMPILE_DCC_CV */
++
++#ifdef __cplusplus
++}
++#endif /* __cplusplus */
++
++#endif /* __OPENLCB_OPENLCB_APPLICATION_DCC_CV__ */
+diff --git a/src/openlcb/openlcb_config.c b/src/openlcb/openlcb_config.c
+index 5b684329..8a307415 100644
+--- a/src/openlcb/openlcb_config.c
++++ b/src/openlcb/openlcb_config.c
+@@ -132,6 +132,10 @@ static interface_protocol_train_handler_t _train_handler;
+ static interface_openlcb_application_train_t _app_train;
+ #endif
+ 
++#ifdef OPENLCB_COMPILE_DCC_CV
++static interface_openlcb_application_dcc_cv_t _app_dcc_cv;
++#endif
++
+ #if defined(OPENLCB_COMPILE_TRAIN) && defined(OPENLCB_COMPILE_TRAIN_SEARCH)
+ static interface_protocol_train_search_handler_t _train_search;
+ #endif
+@@ -871,6 +875,16 @@ static void _build_config_mem_read(void) {
+     _config_read.read_request_config_mem = &ProtocolConfigMemReadHandler_read_request_config_mem;
+     _config_read.read_request_acdi_manufacturer = &ProtocolConfigMemReadHandler_read_request_acdi_manufacturer;
+     _config_read.read_request_acdi_user = &ProtocolConfigMemReadHandler_read_request_acdi_user;
++
++    // Claimed only when the application supplied a hook, so that without one a read of
++    // space 0xF8 is rejected as unimplemented rather than answered with an error reply.
++#ifdef OPENLCB_COMPILE_DCC_CV
++    if (_config->dcc_cv_read) {
++
++        _config_read.read_request_dcc_cv = &OpenLcbApplicationDccCv_handle_read_request;
++
++    }
++#endif
+ #endif
+ 
+     // Train profile: FDI + Function Config Memory read request handlers
+@@ -897,6 +911,14 @@ static void _build_config_mem_write(void) {
+ #ifndef OPENLCB_COMPILE_BOOTLOADER
+     _config_write.write_request_config_mem                = &ProtocolConfigMemWriteHandler_write_request_config_mem;
+     _config_write.write_request_acdi_user                 =  &ProtocolConfigMemWriteHandler_write_request_acdi_user;
++
++#ifdef OPENLCB_COMPILE_DCC_CV
++    if (_config->dcc_cv_write) {
++
++        _config_write.write_request_dcc_cv                = &OpenLcbApplicationDccCv_handle_write_request;
++
++    }
++#endif
+ #endif
+ 
+     // Train profile: Function Config Memory write request handler
+@@ -973,6 +995,11 @@ static void _build_datagram_handler(void) {
+     // Write address spaces
+     _datagram.memory_write_space_configuration_memory = &ProtocolConfigMemWriteHandler_write_space_config_memory;
+     _datagram.memory_write_space_acdi_user            = &ProtocolConfigMemWriteHandler_write_space_acdi_user;
++
++#ifdef OPENLCB_COMPILE_DCC_CV
++    _datagram.memory_read_space_dcc_cv                = &ProtocolConfigMemReadHandler_read_space_dcc_cv;
++    _datagram.memory_write_space_dcc_cv               = &ProtocolConfigMemWriteHandler_write_space_dcc_cv;
++#endif
+ #endif /* OPENLCB_COMPILE_BOOTLOADER */
+ 
+ #ifdef OPENLCB_COMPILE_FIRMWARE
+@@ -1196,6 +1223,21 @@ static void _build_application(void) {
+ 
+ }
+ 
++#ifdef OPENLCB_COMPILE_DCC_CV
++
++    /** @brief Wires the CAN send function and the application's CV hooks into the DCC CV module. */
++static void _build_app_dcc_cv(void) {
++
++    memset(&_app_dcc_cv, 0, sizeof(_app_dcc_cv));
++
++    _app_dcc_cv.send_openlcb_msg = &OpenLcbMainStatemachine_send_with_sibling_dispatch;
++    _app_dcc_cv.dcc_cv_read      = _config->dcc_cv_read;
++    _app_dcc_cv.dcc_cv_write     = _config->dcc_cv_write;
++
++}
++
++#endif /* OPENLCB_COMPILE_DCC_CV */
++
+ // ---- Public API ----
+ 
+     /**
+@@ -1242,6 +1284,10 @@ void OpenLcbConfig_initialize(const openlcb_config_t *config) {
+     _build_config_mem_operations();
+ #endif
+ 
++#ifdef OPENLCB_COMPILE_DCC_CV
++    _build_app_dcc_cv();
++#endif
++
+ #ifdef OPENLCB_COMPILE_BROADCAST_TIME
+     _build_broadcast_time();
+     _build_app_broadcast_time();
+@@ -1280,6 +1326,10 @@ void OpenLcbConfig_initialize(const openlcb_config_t *config) {
+     ProtocolConfigMemOperationsHandler_initialize(&_config_ops);
+ #endif
+ 
++#ifdef OPENLCB_COMPILE_DCC_CV
++    OpenLcbApplicationDccCv_initialize(&_app_dcc_cv);
++#endif
++
+ #ifdef OPENLCB_COMPILE_EVENTS
+     ProtocolEventTransport_initialize(&_event_transport);
+ #endif
+@@ -1369,6 +1419,10 @@ static void _run_periodic_services(void) {
+     ProtocolTrainSearchHandler_100ms_timer_tick(tick);
+ #endif
+ 
++#ifdef OPENLCB_COMPILE_DCC_CV
++    OpenLcbApplicationDccCv_run(tick);
++#endif
++
+ }
+ 
+     /** @brief Runs one iteration of all state machines and periodic services. */
+diff --git a/src/openlcb/openlcb_config.h b/src/openlcb/openlcb_config.h
+index a0131e08..d024d34f 100644
+--- a/src/openlcb/openlcb_config.h
++++ b/src/openlcb/openlcb_config.h
+@@ -89,6 +89,10 @@
+ #error "OPENLCB_COMPILE_DCC_DETECTOR requires OPENLCB_COMPILE_EVENTS"
+ #endif
+ 
++#if defined(OPENLCB_COMPILE_DCC_CV) && !defined(OPENLCB_COMPILE_MEMORY_CONFIGURATION)
++#error "OPENLCB_COMPILE_DCC_CV requires OPENLCB_COMPILE_MEMORY_CONFIGURATION"
++#endif
++
+ // Transport selection validation has moved to openlcb_types.h so that every
+ // header (including can_config.h / tcp_types.h) sees the resolved flag before
+ // checking its own #ifdef guard.
+@@ -179,6 +183,12 @@
+ #pragma message "OpenLcbCLib: DCC_DETECTOR = OFF"
+ #endif
+ 
++#ifdef OPENLCB_COMPILE_DCC_CV
++#pragma message "OpenLcbCLib: DCC_CV = ON"
++#else
++#pragma message "OpenLcbCLib: DCC_CV = OFF"
++#endif
++
+ #endif /* OPENLCB_COMPILE_VERBOSE */
+ 
+ #ifdef OPENLCB_COMPILE_STREAM
+@@ -194,6 +204,10 @@
+ #include "openlcb_application_dcc_detector.h"
+ #endif /* OPENLCB_COMPILE_DCC_DETECTOR */
+ 
++#ifdef OPENLCB_COMPILE_DCC_CV
++#include "openlcb_application_dcc_cv.h"
++#endif /* OPENLCB_COMPILE_DCC_CV */
++
+     /**
+      * @brief User configuration for OpenLcbCLib.
+      *
+@@ -304,6 +318,29 @@ typedef struct {
+ 
+ #endif /* OPENLCB_COMPILE_MEMORY_CONFIGURATION */
+ 
++#ifdef OPENLCB_COMPILE_DCC_CV
++
++    // =========================================================================
++    // DCC CV space 0xF8 (requires MEMORY_CONFIGURATION)
++    // =========================================================================
++
++        /**
++         * @brief Read one DCC CV.  Optional (NULL = reads of space 0xF8 are rejected).
++         *
++         * @details May answer immediately or defer; see @ref dcc_cv_read_func_t and
++         * openlcb_application_dcc_cv.h.
++         */
++    dcc_cv_read_func_t dcc_cv_read;
++
++        /**
++         * @brief Write one DCC CV.  Optional (NULL = writes of space 0xF8 are rejected).
++         *
++         * @details See @ref dcc_cv_write_func_t.
++         */
++    dcc_cv_write_func_t dcc_cv_write;
++
++#endif /* OPENLCB_COMPILE_DCC_CV */
++
+ #ifdef OPENLCB_COMPILE_FIRMWARE
+ 
+     // =========================================================================
+diff --git a/src/openlcb/openlcb_defines.h b/src/openlcb/openlcb_defines.h
+index a1e093a8..bc2ce325 100644
+--- a/src/openlcb/openlcb_defines.h
++++ b/src/openlcb/openlcb_defines.h
+@@ -1070,6 +1070,9 @@ extern "C" {
+     /** @brief Train Function Configuration Memory space */
+ #define CONFIG_MEM_SPACE_TRAIN_FUNCTION_CONFIGURATION_MEMORY 0xF9
+ 
++    /** @brief DCC CV space - one DCC configuration variable per byte, address = CV number - 1 */
++#define CONFIG_MEM_SPACE_DCC_CV 0xF8
++
+     /** @brief Firmware upgrade space */
+ #define CONFIG_MEM_SPACE_FIRMWARE 0xEF
+ 
+diff --git a/src/openlcb/openlcb_types.h b/src/openlcb/openlcb_types.h
+index 4793adca..6a9c6ab9 100644
+--- a/src/openlcb/openlcb_types.h
++++ b/src/openlcb/openlcb_types.h
+@@ -705,6 +705,7 @@ extern "C" {
+         user_address_space_info_t address_space_acdi_user;               /**< Space 0xFB */
+         user_address_space_info_t address_space_train_function_definition_info; /**< Space 0xFA */
+         user_address_space_info_t address_space_train_function_config_memory;   /**< Space 0xF9 */
++        user_address_space_info_t address_space_dcc_cv;                   /**< Space 0xF8 */
+         user_address_space_info_t address_space_firmware;                 /**< Space 0xEF */
+         const uint8_t *cdi;   /**< Pointer to CDI XML byte array; NULL when unused */
+         const uint8_t *fdi;   /**< Pointer to FDI XML byte array; NULL when unused */
+diff --git a/src/openlcb/protocol_config_mem_operations_handler.c b/src/openlcb/protocol_config_mem_operations_handler.c
+index d771d461..a7f5758d 100644
+--- a/src/openlcb/protocol_config_mem_operations_handler.c
++++ b/src/openlcb/protocol_config_mem_operations_handler.c
+@@ -120,6 +120,10 @@ static const user_address_space_info_t *_decode_to_space_definition(openlcb_stat
+ 
+             return &statemachine_info->openlcb_node->parameters->address_space_train_function_config_memory;
+ 
++        case CONFIG_MEM_SPACE_DCC_CV:
++
++            return &statemachine_info->openlcb_node->parameters->address_space_dcc_cv;
++
+         case CONFIG_MEM_SPACE_FIRMWARE:
+ 
+             return &statemachine_info->openlcb_node->parameters->address_space_firmware;
+diff --git a/src/openlcb/protocol_config_mem_read_handler.c b/src/openlcb/protocol_config_mem_read_handler.c
+index f4101477..6f855d4d 100644
+--- a/src/openlcb/protocol_config_mem_read_handler.c
++++ b/src/openlcb/protocol_config_mem_read_handler.c
+@@ -599,6 +599,18 @@ void ProtocolConfigMemReadHandler_read_space_train_function_config_memory(openlc
+ 
+     _handle_read_request(statemachine_info, &config_mem_read_request_info);
+ 
++}
++
++    /** @brief Dispatch DCC CV (0xF8) read to two-phase handler. */
++void ProtocolConfigMemReadHandler_read_space_dcc_cv(openlcb_statemachine_info_t *statemachine_info) {
++
++    config_mem_read_request_info_t config_mem_read_request_info;
++
++    config_mem_read_request_info.read_space_func = _interface->read_request_dcc_cv;
++    config_mem_read_request_info.space_info = &statemachine_info->openlcb_node->parameters->address_space_dcc_cv;
++
++    _handle_read_request(statemachine_info, &config_mem_read_request_info);
++
+ }
+ 
+ // Message handling stub functions are documented in the header file
+diff --git a/src/openlcb/protocol_config_mem_read_handler.h b/src/openlcb/protocol_config_mem_read_handler.h
+index 2fff5e29..0d3831df 100644
+--- a/src/openlcb/protocol_config_mem_read_handler.h
++++ b/src/openlcb/protocol_config_mem_read_handler.h
+@@ -97,6 +97,8 @@ typedef struct {
+     void (*read_request_train_function_config_definition_info)(openlcb_statemachine_info_t *statemachine_info, config_mem_read_request_info_t *config_mem_read_request_info);
+         /** @brief Custom Train Fn Config (0xF9) read handler.  Optional. */
+     void (*read_request_train_function_config_memory)(openlcb_statemachine_info_t *statemachine_info, config_mem_read_request_info_t *config_mem_read_request_info);
++        /** @brief DCC CV (0xF8) read handler.  Optional; see openlcb_application_dcc_cv.h. */
++    void (*read_request_dcc_cv)(openlcb_statemachine_info_t *statemachine_info, config_mem_read_request_info_t *config_mem_read_request_info);
+ 
+         /** @brief Override reply delay (return N means 2^N seconds).  Optional (default 0). */
+     uint16_t (*delayed_reply_time)(openlcb_statemachine_info_t *statemachine_info, config_mem_read_request_info_t *config_mem_read_request_info);
+@@ -169,6 +171,13 @@ extern "C" {
+          */
+     extern void ProtocolConfigMemReadHandler_read_space_train_function_config_memory(openlcb_statemachine_info_t *statemachine_info);
+ 
++        /**
++         * @brief Read from DCC CV space (0xF8).
++         *
++         * @param statemachine_info  Pointer to @ref openlcb_statemachine_info_t context.
++         */
++    extern void ProtocolConfigMemReadHandler_read_space_dcc_cv(openlcb_statemachine_info_t *statemachine_info);
++
+     // ---- Outgoing read requests (client side — reading from another node) ----
+ 
+         /**
+diff --git a/src/openlcb/protocol_config_mem_write_handler.c b/src/openlcb/protocol_config_mem_write_handler.c
+index 63e281f7..129ced90 100644
+--- a/src/openlcb/protocol_config_mem_write_handler.c
++++ b/src/openlcb/protocol_config_mem_write_handler.c
+@@ -360,6 +360,18 @@ void ProtocolConfigMemWriteHandler_write_space_train_function_config_memory(open
+ 
+     _dispatch_write_request(statemachine_info, &config_mem_write_request_info);
+ 
++}
++
++    /** @brief Dispatch DCC CV (0xF8) write to two-phase handler. */
++void ProtocolConfigMemWriteHandler_write_space_dcc_cv(openlcb_statemachine_info_t *statemachine_info) {
++
++    config_mem_write_request_info_t config_mem_write_request_info;
++
++    config_mem_write_request_info.write_space_func = _interface->write_request_dcc_cv;
++    config_mem_write_request_info.space_info = &statemachine_info->openlcb_node->parameters->address_space_dcc_cv;
++
++    _dispatch_write_request(statemachine_info, &config_mem_write_request_info);
++
+ }
+ 
+ // ============================================================================
+diff --git a/src/openlcb/protocol_config_mem_write_handler.h b/src/openlcb/protocol_config_mem_write_handler.h
+index 30414e79..4e0f78db 100644
+--- a/src/openlcb/protocol_config_mem_write_handler.h
++++ b/src/openlcb/protocol_config_mem_write_handler.h
+@@ -87,6 +87,8 @@ typedef struct {
+     void (*write_request_train_function_config_definition_info)(openlcb_statemachine_info_t *statemachine_info, config_mem_write_request_info_t *config_mem_write_request_info);
+         /** @brief Optional — Train Fn Config (0xF9) write handler. */
+     void (*write_request_train_function_config_memory)(openlcb_statemachine_info_t *statemachine_info, config_mem_write_request_info_t *config_mem_write_request_info);
++        /** @brief Optional — DCC CV (0xF8) write handler; see openlcb_application_dcc_cv.h. */
++    void (*write_request_dcc_cv)(openlcb_statemachine_info_t *statemachine_info, config_mem_write_request_info_t *config_mem_write_request_info);
+         /** @brief Optional — Firmware (0xEF) write handler (receives write_result completion callback). */
+     void (*write_request_firmware)(openlcb_statemachine_info_t *statemachine_info, config_mem_write_request_info_t *config_mem_write_request_info, write_result_t write_result);
+ 
+@@ -165,6 +167,13 @@ extern "C" {
+          */
+     extern void ProtocolConfigMemWriteHandler_write_space_train_function_config_memory(openlcb_statemachine_info_t *statemachine_info);
+ 
++        /**
++         * @brief Write to DCC CV space (0xF8).
++         *
++         * @param statemachine_info  Pointer to @ref openlcb_statemachine_info_t context.
++         */
++    extern void ProtocolConfigMemWriteHandler_write_space_dcc_cv(openlcb_statemachine_info_t *statemachine_info);
++
+         /**
+          * @brief Write to Firmware space (0xEF).
+          *
+diff --git a/src/openlcb/protocol_datagram_handler.c b/src/openlcb/protocol_datagram_handler.c
+index 396b55dc..0a886ca6 100644
+--- a/src/openlcb/protocol_datagram_handler.c
++++ b/src/openlcb/protocol_datagram_handler.c
+@@ -160,6 +160,12 @@ static void _handle_read_address_space_at_offset_6(openlcb_statemachine_info_t *
+ 
+             break;
+ 
++        case CONFIG_MEM_SPACE_DCC_CV:
++
++            _handle_subcommand(statemachine_info, _interface->memory_read_space_dcc_cv);
++
++            break;
++
+         default:
+ 
+             ProtocolDatagramHandler_load_datagram_rejected_message(statemachine_info, ERROR_PERMANENT_NOT_IMPLEMENTED_SUBCOMMAND_UNKNOWN);
+@@ -502,6 +508,12 @@ static void _handle_write_address_space_at_offset_6(openlcb_statemachine_info_t
+ 
+             break;
+ 
++        case CONFIG_MEM_SPACE_DCC_CV:
++
++            _handle_subcommand(statemachine_info, _interface->memory_write_space_dcc_cv);
++
++            break;
++
+         case CONFIG_MEM_SPACE_FIRMWARE:
+ 
+             _handle_subcommand(statemachine_info, _interface->memory_write_space_firmware_upgrade);
+diff --git a/src/openlcb/protocol_datagram_handler.h b/src/openlcb/protocol_datagram_handler.h
+index 39e21652..51298361 100644
+--- a/src/openlcb/protocol_datagram_handler.h
++++ b/src/openlcb/protocol_datagram_handler.h
+@@ -80,6 +80,8 @@ typedef struct {
+     void (*memory_read_space_train_function_definition_info)(openlcb_statemachine_info_t *statemachine_info);
+         /** @brief Read Train Fn Config (0xF9) via datagram.  Optional. */
+     void (*memory_read_space_train_function_config_memory)(openlcb_statemachine_info_t *statemachine_info);
++        /** @brief Read DCC CV (0xF8) via datagram.  Optional. */
++    void (*memory_read_space_dcc_cv)(openlcb_statemachine_info_t *statemachine_info);
+ 
+     // =========================================================================
+     // Datagram-transport READ reply handlers  (client side — OK / fail)
+@@ -186,6 +188,8 @@ typedef struct {
+     void (*memory_write_space_train_function_definition_info)(openlcb_statemachine_info_t *statemachine_info);
+         /** @brief Write Train Fn Config (0xF9) via datagram.  Optional. */
+     void (*memory_write_space_train_function_config_memory)(openlcb_statemachine_info_t *statemachine_info);
++        /** @brief Write DCC CV (0xF8) via datagram.  Optional. */
++    void (*memory_write_space_dcc_cv)(openlcb_statemachine_info_t *statemachine_info);
+         /** @brief Write Firmware Upgrade space via datagram.  Optional. */
+     void (*memory_write_space_firmware_upgrade)(openlcb_statemachine_info_t *statemachine_info);
+ 
+-- 
+2.52.0.windows.1
+

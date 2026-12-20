@@ -1,0 +1,708 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<?xml-stylesheet type="text/xsl" href="http://openlcb.org/trunk/prototypes/xml/xslt/cdi.xsl"?>
+<cdi xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://openlcb.org/schema/cdi/1/4/cdi.xsd">
+<identification>
+<manufacturer>Gamble</manufacturer>
+<model>LCC Command Station</model>
+<hardwareVersion>int_v2</hardwareVersion>
+<softwareVersion>20.1</softwareVersion>
+</identification>
+<acdi/>
+<segment origin="0" space="253">
+<name>Node</name>
+<group>
+<name>Node ID</name>
+<description>User-provided description of the node</description>
+<string size="63">
+<name>Node Name</name>
+</string>
+<string size="64">
+<name>Node Description</name>
+</string>
+</group>
+</segment>
+<segment origin="127" space="253">
+<name>Reset Control</name>
+<description>Controls what this node does the next time it is reset or rebooted. The choice goes back to Normal Operation once it has been carried out. A reset never changes the node ID. This node creates no event IDs of its own (the Accessory Map holds only the ones it is given), so both clearing choices do the same thing here: its settings, the Active Locomotives list and the Accessory Map go back to their defaults.</description>
+<int size="1">
+<name>Flag</name>
+<default>238</default>
+<map>
+<relation><property>238</property><value>Normal Operation</value></relation>
+<relation><property>51</property><value>Clear Everything but Create New Unused EventIDs</value></relation>
+<relation><property>255</property><value>Clear Everything back to Factory Defaults</value></relation>
+</map>
+</int>
+</segment>
+<segment origin="128" space="253">
+<name>Command Station</name>
+<description>Settings for the command station as a whole.</description>
+<int size="1">
+<name>Behavior After Power Returns</name>
+<description>What locomotives do when the layout comes out of Emergency Off (for example JMRI's power button switched back on) or Emergency Stop. A locomotive is held stopped for as long as any emergency is active; this chooses what happens once the last one clears.</description>
+<default>0</default>
+<map>
+<relation><property>0</property><value>Stay stopped until the throttle sends a new speed</value></relation>
+<relation><property>1</property><value>Resume at the speed the throttle last set</value></relation>
+</map>
+</int>
+<int size="2">
+<name>RailCom Presence Timeout (ms)</name>
+<description>How long a locomotive's RailCom address may go unheard before the station reports that the locomotive has left the track (the exit event of the DCC Detection protocol). 200 to 60000; a shorter time reports departures sooner but is fooled by an occasional missed reply.</description>
+<min>200</min>
+<max>60000</max>
+<default>5000</default>
+</int>
+<int size="1">
+<name>Max Active Locomotives</name>
+<description>How many different locomotives this station may control between one reboot and the next. Once a locomotive gets a place, it keeps it for the rest of that session, even after its throttle lets go -- the count only ever goes up until the next reboot. 1 to 32; there is no reason to set this above how many locomotives are actually run, since a lower number just means a runaway search stops sooner rather than filling the station's memory.</description>
+<min>1</min>
+<max>32</max>
+<default>32</default>
+</int>
+</segment>
+<segment origin="136" space="253">
+<name>Track Meters</name>
+<description>Sends the main track's current and voltage to JMRI, which shows them in its meter window (JMRI creates the two meters by itself once the first report arrives). There is no voltage measurement: while the main track is on the voltage shown is the Supply Voltage set below, and while it is off it is 0.</description>
+<int size="1">
+<name>Reports</name>
+<default>0</default>
+<map>
+<relation><property>0</property><value>Send to JMRI</value></relation>
+<relation><property>1</property><value>Off</value></relation>
+</map>
+</int>
+<int size="2">
+<name>Supply Voltage (0.1 V)</name>
+<description>The track supply voltage, in tenths of a volt: 150 is 15.0 V. 10 to 300.</description>
+<min>10</min>
+<max>300</max>
+<default>150</default>
+</int>
+<int size="1">
+<name>Report Interval (s)</name>
+<description>Seconds between reports. 1 to 60. The current is averaged over one second, so reporting more often would not show anything new.</description>
+<min>1</min>
+<max>60</max>
+<default>1</default>
+</int>
+</segment>
+<segment origin="314" space="253">
+<name>Track Meter Sensitivity</name>
+<description>When a Track Meters report is skipped. At each Report Interval the reading is sent only if the current or the voltage has changed from the last report sent by more than the amount set here, or if the last report is more than a minute old (so a JMRI started later still finds the meters).</description>
+<int size="2">
+<name>Current Sensitivity (mA)</name>
+<description>A current change larger than this is reported. 1 to 1000.</description>
+<min>1</min>
+<max>1000</max>
+<default>10</default>
+</int>
+<int size="1">
+<name>Voltage Sensitivity (0.1 V)</name>
+<description>A voltage change larger than this is reported, in tenths of a volt: 1 is 0.1 V. 1 to 50. The voltage only changes when the main track is switched on or off, or the Supply Voltage is changed.</description>
+<min>1</min>
+<max>50</max>
+<default>1</default>
+</int>
+</segment>
+<segment origin="140" space="253">
+<name>DCC Gateway</name>
+<description>Turns the standard LCC DCC accessory events into DCC accessory commands on the main track, so JMRI turnouts, Logix or any LCC node (a panel button, say) can throw DCC turnouts. Accessory n closed is event 01.01.02.00.00.FF plus (n-1)*2+1 in the last two bytes, thrown is (n-1)*2 -- the numbering of OpenMRN and TCS command stations, where accessory 1 is the first output of board 0. The serial console's "accy n" prints the event IDs for accessory n.</description>
+<int size="1">
+<name>Mode</name>
+<default>0</default>
+<map>
+<relation><property>0</property><value>On, with an off command after the pulse time</value></relation>
+<relation><property>1</property><value>On, no off command</value></relation>
+<relation><property>2</property><value>Off</value></relation>
+</map>
+</int>
+<int size="2">
+<name>Pulse Time (ms)</name>
+<description>How long after a switch command the matching off command is sent, as JMRI's own DCC turnouts do. 10 to 5000. Only used with the first mode; decoders that time their own outputs do not need it.</description>
+<min>10</min>
+<max>5000</max>
+<default>200</default>
+</int>
+<int size="1">
+<name>Queue Time Limit (s)</name>
+<description>While the main track is off, a command waits up to this many seconds for the power to come back, then is thrown away as out of date. 0 throws commands away at once while the track is off. 0 to 60.</description>
+<min>0</min>
+<max>60</max>
+<default>10</default>
+</int>
+</segment>
+<segment origin="144" space="253">
+<name>Short Circuit Protection</name>
+<description>What the station does when the main track has a short circuit or draws too much current. If the current stays above the Trip Current for the Trip Time, or the track driver keeps shutting itself down (a hard short makes it do that), the main track power is cut. The Trip Scope segment, after this one, says whether that is all (the default) or whether an Emergency Off is also sent on the LCC bus, which switches off the whole layout and shows in JMRI's power indicator. The Action After a Trip says what happens next. The programming track is protected too, with fixed limits: a short there cuts its power and the programming request answers with a short circuit error.</description>
+<int size="1">
+<name>Action After a Trip</name>
+<description>Stay off keeps the power off until it is switched on again: the display's power button or JMRI's, a Clear Emergency Off, or [On] or [Reset] on the display's Boosters page. Retry switches it on again by itself after the Retry Delay, up to the Retry Count times in a row.</description>
+<default>0</default>
+<map>
+<relation><property>0</property><value>Stay off until power is switched on again</value></relation>
+<relation><property>1</property><value>Retry automatically</value></relation>
+</map>
+</int>
+<int size="2">
+<name>Trip Current (mA)</name>
+<description>The current above which the track counts as overloaded. The range is what this board's track driver allows: the driver limits the current itself a little above the highest setting. A harder short makes the driver shut itself down instead; that trips after the Trip Time whatever this setting is.</description>
+<min>100</min>
+<max>9684</max>
+<default>8800</default>
+</int>
+<int size="2">
+<name>Trip Time (ms)</name>
+<description>How long the current has to stay above the Trip Current, or the track driver has to keep shutting itself down, before the power is cut. 10 to 1000. A longer time rides through the surge of locomotive capacitors charging when power comes on; a shorter time cuts a real short circuit sooner.</description>
+<min>10</min>
+<max>1000</max>
+<default>30</default>
+</int>
+<int size="1">
+<name>Retry Count</name>
+<description>With Retry chosen: how many times in a row the station switches the power on again before it gives up and stays off. The count starts over once the track has stayed powered for 30 seconds. 1 to 10.</description>
+<min>1</min>
+<max>10</max>
+<default>3</default>
+</int>
+<int size="2">
+<name>Retry Delay (s)</name>
+<description>With Retry chosen: seconds to wait before each try. 1 to 600.</description>
+<min>1</min>
+<max>600</max>
+<default>5</default>
+</int>
+</segment>
+<segment origin="2761" space="253">
+<name>Trip Scope</name>
+<description>What a short circuit trip on this station's main track switches off, when the layout has boosters. This district only (the default): the station's own main track is cut and nothing is sent on LCC, so the boosters' districts run on; JMRI's power indicator does not show the trip, the display, its Boosters page and the console do. The whole layout: the trip also sends an Emergency Off, which switches off every booster that follows the layout's Emergency Off and shows in JMRI's power indicator, as every trip did before. Each booster has the same choice for its own trips.</description>
+<int size="1">
+<name>On a Trip</name>
+<default>0</default>
+<map>
+<relation><property>0</property><value>Switch off this district only</value></relation>
+<relation><property>1</property><value>Switch off the whole layout (send Emergency Off)</value></relation>
+</map>
+</int>
+</segment>
+<segment origin="152" space="253">
+<name>Throttle Screen</name>
+<description>How the station's own touch-screen throttle treats each function button, for every locomotive. Latching: a tap turns the function on and the next tap off. Momentary: on only while the button is held, for a horn or a bell. JMRI's throttles are not affected.</description>
+<int size="1">
+<name>F0</name>
+<min>1</min>
+<max>2</max>
+<default>1</default>
+<map>
+<relation><property>1</property><value>Latching</value></relation>
+<relation><property>2</property><value>Momentary</value></relation>
+</map>
+</int>
+<int size="1">
+<name>F1</name>
+<min>1</min>
+<max>2</max>
+<default>2</default>
+<map>
+<relation><property>1</property><value>Latching</value></relation>
+<relation><property>2</property><value>Momentary</value></relation>
+</map>
+</int>
+<int size="1">
+<name>F2</name>
+<min>1</min>
+<max>2</max>
+<default>2</default>
+<map>
+<relation><property>1</property><value>Latching</value></relation>
+<relation><property>2</property><value>Momentary</value></relation>
+</map>
+</int>
+<int size="1">
+<name>F3</name>
+<min>1</min>
+<max>2</max>
+<default>1</default>
+<map>
+<relation><property>1</property><value>Latching</value></relation>
+<relation><property>2</property><value>Momentary</value></relation>
+</map>
+</int>
+<int size="1">
+<name>F4</name>
+<min>1</min>
+<max>2</max>
+<default>1</default>
+<map>
+<relation><property>1</property><value>Latching</value></relation>
+<relation><property>2</property><value>Momentary</value></relation>
+</map>
+</int>
+<int size="1">
+<name>F5</name>
+<min>1</min>
+<max>2</max>
+<default>1</default>
+<map>
+<relation><property>1</property><value>Latching</value></relation>
+<relation><property>2</property><value>Momentary</value></relation>
+</map>
+</int>
+<int size="1">
+<name>F6</name>
+<min>1</min>
+<max>2</max>
+<default>1</default>
+<map>
+<relation><property>1</property><value>Latching</value></relation>
+<relation><property>2</property><value>Momentary</value></relation>
+</map>
+</int>
+<int size="1">
+<name>F7</name>
+<min>1</min>
+<max>2</max>
+<default>1</default>
+<map>
+<relation><property>1</property><value>Latching</value></relation>
+<relation><property>2</property><value>Momentary</value></relation>
+</map>
+</int>
+<int size="1">
+<name>F8</name>
+<min>1</min>
+<max>2</max>
+<default>1</default>
+<map>
+<relation><property>1</property><value>Latching</value></relation>
+<relation><property>2</property><value>Momentary</value></relation>
+</map>
+</int>
+<int size="1">
+<name>F9</name>
+<min>1</min>
+<max>2</max>
+<default>1</default>
+<map>
+<relation><property>1</property><value>Latching</value></relation>
+<relation><property>2</property><value>Momentary</value></relation>
+</map>
+</int>
+<int size="1">
+<name>F10</name>
+<min>1</min>
+<max>2</max>
+<default>1</default>
+<map>
+<relation><property>1</property><value>Latching</value></relation>
+<relation><property>2</property><value>Momentary</value></relation>
+</map>
+</int>
+<int size="1">
+<name>F11</name>
+<min>1</min>
+<max>2</max>
+<default>1</default>
+<map>
+<relation><property>1</property><value>Latching</value></relation>
+<relation><property>2</property><value>Momentary</value></relation>
+</map>
+</int>
+<int size="1">
+<name>F12</name>
+<min>1</min>
+<max>2</max>
+<default>1</default>
+<map>
+<relation><property>1</property><value>Latching</value></relation>
+<relation><property>2</property><value>Momentary</value></relation>
+</map>
+</int>
+<int size="1">
+<name>F13</name>
+<min>1</min>
+<max>2</max>
+<default>1</default>
+<map>
+<relation><property>1</property><value>Latching</value></relation>
+<relation><property>2</property><value>Momentary</value></relation>
+</map>
+</int>
+<int size="1">
+<name>F14</name>
+<min>1</min>
+<max>2</max>
+<default>1</default>
+<map>
+<relation><property>1</property><value>Latching</value></relation>
+<relation><property>2</property><value>Momentary</value></relation>
+</map>
+</int>
+<int size="1">
+<name>F15</name>
+<min>1</min>
+<max>2</max>
+<default>1</default>
+<map>
+<relation><property>1</property><value>Latching</value></relation>
+<relation><property>2</property><value>Momentary</value></relation>
+</map>
+</int>
+<int size="1">
+<name>F16</name>
+<min>1</min>
+<max>2</max>
+<default>1</default>
+<map>
+<relation><property>1</property><value>Latching</value></relation>
+<relation><property>2</property><value>Momentary</value></relation>
+</map>
+</int>
+<int size="1">
+<name>F17</name>
+<min>1</min>
+<max>2</max>
+<default>1</default>
+<map>
+<relation><property>1</property><value>Latching</value></relation>
+<relation><property>2</property><value>Momentary</value></relation>
+</map>
+</int>
+<int size="1">
+<name>F18</name>
+<min>1</min>
+<max>2</max>
+<default>1</default>
+<map>
+<relation><property>1</property><value>Latching</value></relation>
+<relation><property>2</property><value>Momentary</value></relation>
+</map>
+</int>
+<int size="1">
+<name>F19</name>
+<min>1</min>
+<max>2</max>
+<default>1</default>
+<map>
+<relation><property>1</property><value>Latching</value></relation>
+<relation><property>2</property><value>Momentary</value></relation>
+</map>
+</int>
+<int size="1">
+<name>F20</name>
+<min>1</min>
+<max>2</max>
+<default>1</default>
+<map>
+<relation><property>1</property><value>Latching</value></relation>
+<relation><property>2</property><value>Momentary</value></relation>
+</map>
+</int>
+<int size="1">
+<name>F21</name>
+<min>1</min>
+<max>2</max>
+<default>1</default>
+<map>
+<relation><property>1</property><value>Latching</value></relation>
+<relation><property>2</property><value>Momentary</value></relation>
+</map>
+</int>
+<int size="1">
+<name>F22</name>
+<min>1</min>
+<max>2</max>
+<default>1</default>
+<map>
+<relation><property>1</property><value>Latching</value></relation>
+<relation><property>2</property><value>Momentary</value></relation>
+</map>
+</int>
+<int size="1">
+<name>F23</name>
+<min>1</min>
+<max>2</max>
+<default>1</default>
+<map>
+<relation><property>1</property><value>Latching</value></relation>
+<relation><property>2</property><value>Momentary</value></relation>
+</map>
+</int>
+<int size="1">
+<name>F24</name>
+<min>1</min>
+<max>2</max>
+<default>1</default>
+<map>
+<relation><property>1</property><value>Latching</value></relation>
+<relation><property>2</property><value>Momentary</value></relation>
+</map>
+</int>
+<int size="1">
+<name>F25</name>
+<min>1</min>
+<max>2</max>
+<default>1</default>
+<map>
+<relation><property>1</property><value>Latching</value></relation>
+<relation><property>2</property><value>Momentary</value></relation>
+</map>
+</int>
+<int size="1">
+<name>F26</name>
+<min>1</min>
+<max>2</max>
+<default>1</default>
+<map>
+<relation><property>1</property><value>Latching</value></relation>
+<relation><property>2</property><value>Momentary</value></relation>
+</map>
+</int>
+<int size="1">
+<name>F27</name>
+<min>1</min>
+<max>2</max>
+<default>1</default>
+<map>
+<relation><property>1</property><value>Latching</value></relation>
+<relation><property>2</property><value>Momentary</value></relation>
+</map>
+</int>
+<int size="1">
+<name>F28</name>
+<min>1</min>
+<max>2</max>
+<default>1</default>
+<map>
+<relation><property>1</property><value>Latching</value></relation>
+<relation><property>2</property><value>Momentary</value></relation>
+</map>
+</int>
+</segment>
+<segment origin="317" space="253">
+<name>Display and Console</name>
+<description>How the display shows the layout's fast clock, and whether the serial console (and the display's Console page) lists every CAN frame the station sends and receives. Both can also be switched on the display's Settings page: the gear on the Console page.</description>
+<int size="1">
+<name>Clock Format</name>
+<min>0</min>
+<max>1</max>
+<default>0</default>
+<map>
+<relation><property>0</property><value>12 hour (3:05 PM)</value></relation>
+<relation><property>1</property><value>24 hour (15:05)</value></relation>
+</map>
+</int>
+<int size="1">
+<name>Console LCC Traffic</name>
+<description>Every CAN frame as an Rx: or Tx: line ("Debug Messages" on the display's Settings page). Handy when looking into a problem, but a busy bus floods the console, so it is hidden by default.</description>
+<min>0</min>
+<max>1</max>
+<default>1</default>
+<map>
+<relation><property>0</property><value>Show</value></relation>
+<relation><property>1</property><value>Hide</value></relation>
+</map>
+</int>
+</segment>
+<segment origin="184" space="253">
+<name>LCC Hub</name>
+<description>The station can be JMRI's connection to the LCC bus, so no separate USB-CAN adapter is needed. With the USB Port set to LCC Hub, the USB port carries GridConnect: in JMRI, a "CAN via GridConnect" connection on the station's serial port. The serial console then moves to the display's Console page. The Console page has a button that switches this too. Another node must be on the CAN bus to acknowledge frames. When the station restarts, its USB port disappears and comes back, so JMRI's connection has to be restarted too.</description>
+<int size="1">
+<name>USB Port</name>
+<min>0</min>
+<max>1</max>
+<default>0</default>
+<map>
+<relation><property>0</property><value>Serial Console</value></relation>
+<relation><property>1</property><value>LCC Hub (GridConnect for JMRI)</value></relation>
+</map>
+</int>
+</segment>
+<segment origin="192" space="253">
+<name>Active Locomotives</name>
+<description>Locomotives this station brings up again every time it starts, so a throttle that is still open keeps working after a restart. The station fills this in as throttles pick locomotives up and clears entries as they put them down. You can also clear or add an entry here; changes take effect at the next restart. A DCC address of 0 means the entry is empty.</description>
+<group replication="8">
+<name>Locomotives</name>
+<repname>Locomotive</repname>
+<int size="2">
+<name>DCC Address</name>
+<min>0</min>
+<max>10239</max>
+<default>0</default>
+</int>
+<int size="1">
+<name>Address Type</name>
+<default>0</default>
+<map>
+<relation><property>0</property><value>Short (1-127)</value></relation>
+<relation><property>1</property><value>Long (1-10239)</value></relation>
+</map>
+</int>
+</group>
+</segment>
+<segment origin="216" space="253">
+<name>WiFi</name>
+<description>The LCC hub's WiFi link, on a station built for the Raspberry Pi Pico 2 W (on a plain Pico 2 these settings do nothing). With WiFi on, the station joins this network and JMRI connects with an "LCC via TCP (GridConnect)" connection to the station on port 12021; the station also advertises it (mDNS, _openlcb-can._tcp). With no network name, or with Access Point chosen, the station opens its own WiFi network instead, named lcc-cs- and the last six hex digits of its node ID, with the password lccstation; its web page is then at http://192.168.42.1/. The Status page shows the station's address. The password can be read back over LCC like every setting here.</description>
+<int size="1">
+<name>WiFi</name>
+<min>0</min>
+<max>2</max>
+<default>1</default>
+<map>
+<relation><property>0</property><value>Off</value></relation>
+<relation><property>1</property><value>On</value></relation>
+<relation><property>2</property><value>Access Point</value></relation>
+</map>
+</int>
+<string size="33">
+<name>Network Name</name>
+<description>The WiFi network (SSID) to join.</description>
+</string>
+<string size="64">
+<name>Password</name>
+<description>The network's password (WPA2), 8-63 characters; empty for an open network.</description>
+</string>
+</segment>
+<segment origin="319" space="253">
+<name>Web Page</name>
+<description>The station's own web page, on a station built for the Raspberry Pi Pico 2 W: these settings in any browser, at http://lcc-cs-xxxxxx.local/ or the station's address (type the http://). Open: the settings, and a firmware update from a .bin file, which the station checks is for this station before taking it. Settings Only: the settings, no firmware update. Closed: no web page at all. Also on the display's Settings page and the console (web open, web settings, web closed). Restoring defaults keeps it; a factory reset makes it Open.</description>
+<int size="1">
+<name>Web Page</name>
+<min>0</min>
+<max>2</max>
+<default>0</default>
+<map>
+<relation><property>0</property><value>Open</value></relation>
+<relation><property>1</property><value>Settings Only</value></relation>
+<relation><property>2</property><value>Closed</value></relation>
+</map>
+</int>
+</segment>
+<segment origin="320" space="253">
+<name>Accessory Map</name>
+<description>Any LCC event to a DCC accessory. A line listens for two events and sends the DCC accessory command each one stands for, so a panel button, a Signal LCC or a JMRI turnout with events of its own drives a DCC decoder without being taught the standard DCC accessory events (the DCC Gateway segment; those keep working too). For a turnout, Event A closes it and Event B throws it; for a signal, each event sends its aspect. The DCC Gateway's Mode and Queue Time Limit apply. The display's Turnouts page lists the lines in use (Station), sends them, and sets them up from the events it hears (Learn). Restoring defaults keeps the lines; a factory reset clears them.</description>
+<int size="1">
+<name>Keypad Numbering</name>
+<description>How the display's keypad numbers accessories when the station starts: LCC, as the events and this map do (accessory 1 is the first output of board 0), or JMRI's DCC turnouts, which are 4 lower (JMRI DCC turnout 1 is accessory 5).</description>
+<default>0</default>
+<map>
+<relation><property>0</property><value>LCC</value></relation>
+<relation><property>1</property><value>JMRI</value></relation>
+</map>
+</int>
+<int size="1">
+<name>Refresh at Power On</name>
+<description>Whenever the main track comes on, send every line's last known state again, one each quarter second, for decoders that lost theirs. A state is known once the station has sent or heard a command for that accessory since it started.</description>
+<default>0</default>
+<map>
+<relation><property>0</property><value>No</value></relation>
+<relation><property>1</property><value>Yes</value></relation>
+</map>
+</int>
+<group offset="6" replication="64">
+<name>Lines</name>
+<repname>Line</repname>
+<string size="16">
+<name>Name</name>
+<description>Shown on the display's Turnouts page; up to 15 characters.</description>
+</string>
+<int size="1">
+<name>Kind</name>
+<default>0</default>
+<map>
+<relation><property>0</property><value>Unused</value></relation>
+<relation><property>1</property><value>Turnout (basic accessory)</value></relation>
+<relation><property>2</property><value>Signal (extended accessory)</value></relation>
+</map>
+</int>
+<int size="2">
+<name>Number</name>
+<description>In LCC numbering: a turnout's accessory number, 1-2048 (JMRI's DCC turnout number plus 4); a signal's packet address, 0-2047 (the NMRA's user address plus 3).</description>
+<min>0</min>
+<max>2048</max>
+<default>0</default>
+</int>
+<eventid>
+<name>Event A</name>
+<description>Closes the turnout, or sends the signal Aspect A. All zeros: none.</description>
+</eventid>
+<eventid>
+<name>Event B</name>
+<description>Throws the turnout, or sends the signal Aspect B. All zeros: none.</description>
+</eventid>
+<int size="1">
+<name>Aspect A</name>
+<description>Signals only: the aspect Event A sends, 0-255.</description>
+<min>0</min>
+<max>255</max>
+<default>0</default>
+</int>
+<int size="1">
+<name>Aspect B</name>
+<description>Signals only: the aspect Event B sends, 0-255.</description>
+<min>0</min>
+<max>255</max>
+<default>0</default>
+</int>
+<int size="1">
+<name>Off Packet</name>
+<description>Turnouts only: whether an off command follows the DCC Gateway's Pulse Time. Twin-coil machines want one; stall-motor decoders do not care.</description>
+<default>0</default>
+<map>
+<relation><property>0</property><value>As the DCC Gateway's Mode</value></relation>
+<relation><property>1</property><value>Always</value></relation>
+<relation><property>2</property><value>Never</value></relation>
+</map>
+</int>
+</group>
+</segment>
+<segment origin="2760" space="253">
+<name>Web Screen</name>
+<description>The display on the station's web page (its Screen tab), on a station built for the Raspberry Pi Pico 2 W with a display. View Only: a browser shows the display live, and taps in it do nothing. View and Touch: a browser can also tap, drag and hold as at the panel, with no password: track power, throttles and settings, from anyone on the station's network. A finger on the panel always wins. Off: no Screen tab. The Web Page setting Closed turns the screen off too. Also on the console (web screen view, web screen touch, web screen off). Restoring defaults keeps it; a factory reset makes it View Only.</description>
+<int size="1">
+<name>Web Screen</name>
+<min>0</min>
+<max>2</max>
+<default>0</default>
+<map>
+<relation><property>0</property><value>View Only</value></relation>
+<relation><property>1</property><value>View and Touch</value></relation>
+<relation><property>2</property><value>Off</value></relation>
+</map>
+</int>
+</segment>
+<segment origin="2762" space="253">
+<name>Boosters</name>
+<description>The boosters on the layout (LCC_RPiPico_Booster): each sends its status every 5 seconds, which the display's Boosters page and the console's boosters command show, with [On], [Off] and [Reset] for each. The station fills the list below by itself the first time a booster reports, so one that does not report after a boot is shown as missing and asked for its status again. Restoring defaults keeps the list; a factory reset empties it.</description>
+<int size="1">
+<name>Monitoring</name>
+<description>On: the station follows the boosters' status and can switch them. Off: it ignores their status records (the boosters run on as before, and JMRI's meters still show them).</description>
+<default>0</default>
+<map>
+<relation><property>0</property><value>On</value></relation>
+<relation><property>1</property><value>Off</value></relation>
+</map>
+</int>
+<group replication="8">
+<name>Remembered Boosters</name>
+<description>Filled in by the station. Clear a line to forget a booster that has left the layout; one that is still reporting is listed again at its next status.</description>
+<repname>Booster</repname>
+<string size="18">
+<name>Node ID</name>
+<description>As 05.01.01.01.9F.60 (12 hex digits, with or without the dots). Empty: an unused line.</description>
+</string>
+<string size="13">
+<name>Name</name>
+<description>The first 12 characters of the booster's node name, as it last reported it.</description>
+</string>
+</group>
+</segment>
+<segment origin="3011" space="253">
+<name>RailCom Detector</name>
+<description>The detector of this station's main track: a locomotive entering or leaving it, read by RailCom (OpenLCB's DCC Detection), as the console's presence command shows.</description>
+<eventid>
+<name>Detector Event ID</name>
+<description>Its first six bytes name the detector. Each DCC Detection event is those six bytes, then two that carry the locomotive's address and whether it entered or left; the last two bytes here are not used. JMRI's Reporter for this district is the same six bytes. The default is this node's ID with 0A for its first byte, as on the boosters: OpenLCB's range for IDs a layout allocates itself, which no properly allocated node or product uses. On a modular layout, where others may allocate from 0A too, give it an ID from the node IDs' block that no node uses, with .00.00 after it. Not this node's own ID: JMRI's Reporter would also read any other event of this node's as a locomotive. Takes effect at the next reboot. Restoring defaults keeps it; a factory reset sets the default again.</description>
+</eventid>
+</segment>
+</cdi>

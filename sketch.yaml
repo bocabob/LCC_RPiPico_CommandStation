@@ -1,0 +1,9 @@
+# arduino-cli only. The Arduino IDE does not read this file: it keeps each sketch's board settings
+# itself, and there Tools > Flash Size must be "4MB (Sketch: 2MB, FS: 2MB)" -- the build stops
+# with an #error otherwise (src/application_callbacks/callbacks_firmware.cpp).
+#
+# `arduino-cli compile --libraries C:/GdriveBG/Arduino/libraries .` builds the Pico 2 W station with
+# that flash split (the global libraries RPiPico-RA8876, ACAN2517 and I2C_eeprom live there, not in
+# arduino-cli's own sketchbook). No profiles: a profile build sees only the libraries it lists.
+# For the plain Pico 2, pass --fqbn with rpipico2 in place of rpipico2w.
+default_fqbn: rp2040:rp2040:rpipico2w:flash=4194304_2097152,dbgport=Disabled,dbglvl=None,usbstack=picosdk,opt=Small,rtti=Disabled,stackprotect=Disabled,exceptions=Disabled,ipbtstack=ipv4only,uploadmethod=default,profile=Disabled

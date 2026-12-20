@@ -1,0 +1,2 @@
+# git am needs these patches byte-for-byte; keep git from converting their line endings
+*.patch -text

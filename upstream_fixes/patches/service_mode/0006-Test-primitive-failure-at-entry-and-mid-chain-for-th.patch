@@ -1,0 +1,169 @@
+From ee5b26b118c418dfe1c59aac8af7f0983e811829 Mon Sep 17 00:00:00 2001
+From: Bob <bocabobgamble@gmail.com>
+Date: Wed, 23 Sep 2026 13:23:41 -0400
+Subject: [PATCH 6/7] Test primitive failure at entry and mid-chain for the
+ service-mode tasks
+
+Jim Kueneman's review of this PR: "the whole point of the change is the
+failure path" -- this PR's own commit 2 makes these tasks check a
+primitive's return value and fail with BUSY instead of hanging, but nothing
+in the suite made a primitive actually return false. One representative
+pair of tests per task file (direct, paged, register), using read_cv since
+it is the operation every file has: the primitive fails to start on the
+FIRST call (task rejects entry, returns false, state back to IDLE, no
+callback), and fails to start MID-CHAIN (the scan/bit advance's own retry
+call, completing with DCC_SERVICE_MODE_BUSY instead of hanging). Each
+file's other operations (write_cv, read_bit, write_bit, etc.) follow the
+identical shape against their own primitive and were not each duplicated.
+
+Detect's own primitive-failure and unwired-probe coverage is a separate
+commit, since Jim's review raised an additional design question specific
+to that file (the synchronous-callback asymmetry).
+
+Co-Authored-By: Claude Sonnet 5 <noreply@anthropic.com>
+---
+ src/dcc/dcc_service_mode_task_direct_Test.cxx | 36 +++++++++++++++++++
+ src/dcc/dcc_service_mode_task_paged_Test.cxx  | 34 ++++++++++++++++++
+ .../dcc_service_mode_task_register_Test.cxx   | 34 ++++++++++++++++++
+ 3 files changed, 104 insertions(+)
+
+diff --git a/src/dcc/dcc_service_mode_task_direct_Test.cxx b/src/dcc/dcc_service_mode_task_direct_Test.cxx
+index 7550459..e9ae7b2 100644
+--- a/src/dcc/dcc_service_mode_task_direct_Test.cxx
++++ b/src/dcc/dcc_service_mode_task_direct_Test.cxx
+@@ -414,6 +414,42 @@ TEST(DccServiceModeTaskDirect, read_cv_returns_to_idle_and_accepts_second_read)
+ 
+ }
+ 
++// Jim Kueneman's review of upstream PR #2 (2026-09-23): representative "per task" tests for
++// this file -- primitive fails to start at entry, and primitive fails to start mid-chain.
++// Direct mode's other three operations (write_cv, read_bit, write_bit) follow the identical
++// shape against verify_byte/write_byte/write_bit and were not each duplicated here.
++TEST(DccServiceModeTaskDirect, read_cv_verify_bit_fails_at_entry_returns_false_and_idle) {
++
++    setup();
++    verify_bit_return = false;
++
++    EXPECT_FALSE(DccServiceModeTaskDirect_read_cv(1, mock_on_complete, mock_on_progress));
++    EXPECT_EQ(on_complete_count, (uint32_t)0);  /* never started -- no callback */
++
++    /* A following call must be accepted, not rejected by a stuck state. */
++    verify_bit_return = true;
++    EXPECT_TRUE(DccServiceModeTaskDirect_read_cv(1, mock_on_complete, mock_on_progress));
++
++}
++
++TEST(DccServiceModeTaskDirect, read_cv_verify_bit_fails_mid_chain_completes_busy) {
++
++    setup();
++    DccServiceModeTaskDirect_read_cv(1, mock_on_complete, mock_on_progress);
++
++    /* Bit 0 completes; _advance_read_cv() tries to start bit 1 and fails. */
++    verify_bit_return = false;
++    DccServiceModeTaskDirect_on_primitive_complete(DCC_SERVICE_MODE_NO_ACK);
++
++    EXPECT_EQ(on_complete_count, (uint32_t)1);
++    EXPECT_EQ(on_complete_result, DCC_SERVICE_MODE_BUSY);
++
++    /* A following call must be accepted, not rejected by a stuck state. */
++    verify_bit_return = true;
++    EXPECT_TRUE(DccServiceModeTaskDirect_read_cv(1, mock_on_complete, mock_on_progress));
++
++}
++
+ // ============================================================================
+ // write_cv — input validation
+ // ============================================================================
+diff --git a/src/dcc/dcc_service_mode_task_paged_Test.cxx b/src/dcc/dcc_service_mode_task_paged_Test.cxx
+index bcf596b..3bd9d55 100644
+--- a/src/dcc/dcc_service_mode_task_paged_Test.cxx
++++ b/src/dcc/dcc_service_mode_task_paged_Test.cxx
+@@ -225,6 +225,40 @@ TEST(DccServiceModeTaskPaged, read_cv_busy_rejected) {
+ 
+ }
+ 
++// Jim Kueneman's review of upstream PR #2 (2026-09-23): representative "per task" tests for
++// this file -- primitive fails to start at entry, and primitive fails to start mid-chain (the
++// scan-advance's own paged_verify retry). write_cv/read_bit/write_bit follow the identical
++// shape and were not each duplicated here.
++TEST(DccServiceModeTaskPaged, read_cv_paged_verify_fails_at_entry_returns_false_and_idle) {
++
++    setup();
++    paged_verify_return = false;
++
++    EXPECT_FALSE(DccServiceModeTaskPaged_read_cv(1, mock_on_complete, mock_on_progress));
++    EXPECT_EQ(on_complete_count, (uint32_t)0);  /* never started -- no callback */
++
++    paged_verify_return = true;
++    EXPECT_TRUE(DccServiceModeTaskPaged_read_cv(1, mock_on_complete, mock_on_progress));
++
++}
++
++TEST(DccServiceModeTaskPaged, read_cv_paged_verify_fails_mid_scan_completes_busy) {
++
++    setup();
++    DccServiceModeTaskPaged_read_cv(1, mock_on_complete, mock_on_progress);
++
++    /* Value 0 comes back NO_ACK; the scan advance tries value 1 and fails to start. */
++    paged_verify_return = false;
++    step_no_ack();
++
++    EXPECT_EQ(on_complete_count, (uint32_t)1);
++    EXPECT_EQ(on_complete_result, DCC_SERVICE_MODE_BUSY);
++
++    paged_verify_return = true;
++    EXPECT_TRUE(DccServiceModeTaskPaged_read_cv(1, mock_on_complete, mock_on_progress));
++
++}
++
+ // ============================================================================
+ // read_cv — first call issues verify with value 0
+ // ============================================================================
+diff --git a/src/dcc/dcc_service_mode_task_register_Test.cxx b/src/dcc/dcc_service_mode_task_register_Test.cxx
+index 3329219..7aa4814 100644
+--- a/src/dcc/dcc_service_mode_task_register_Test.cxx
++++ b/src/dcc/dcc_service_mode_task_register_Test.cxx
+@@ -414,6 +414,40 @@ TEST(DccServiceModeTaskRegister, read_cv_busy_rejected) {
+ 
+ }
+ 
++// Jim Kueneman's review of upstream PR #2 (2026-09-23): representative "per task" tests for
++// this file -- primitive fails to start at entry, and primitive fails to start mid-chain (the
++// scan-advance's own register_verify retry). Other operations follow the identical shape and
++// were not each duplicated here.
++TEST(DccServiceModeTaskRegister, read_cv_register_verify_fails_at_entry_returns_false_and_idle) {
++
++    setup();
++    register_verify_return = false;
++
++    EXPECT_FALSE(DccServiceModeTaskRegister_read_cv(1, DCC_DECODER_TYPE_MOBILE, mock_on_complete, mock_on_progress));
++    EXPECT_EQ(on_complete_count, (uint32_t)0);  /* never started -- no callback */
++
++    register_verify_return = true;
++    EXPECT_TRUE(DccServiceModeTaskRegister_read_cv(1, DCC_DECODER_TYPE_MOBILE, mock_on_complete, mock_on_progress));
++
++}
++
++TEST(DccServiceModeTaskRegister, read_cv_register_verify_fails_mid_scan_completes_busy) {
++
++    setup();
++    DccServiceModeTaskRegister_read_cv(1, DCC_DECODER_TYPE_MOBILE, mock_on_complete, mock_on_progress);
++
++    /* Value 0 comes back NO_ACK; the scan advance tries value 1 and fails to start. */
++    register_verify_return = false;
++    step_no_ack();
++
++    EXPECT_EQ(on_complete_count, (uint32_t)1);
++    EXPECT_EQ(on_complete_result, DCC_SERVICE_MODE_BUSY);
++
++    register_verify_return = true;
++    EXPECT_TRUE(DccServiceModeTaskRegister_read_cv(1, DCC_DECODER_TYPE_MOBILE, mock_on_complete, mock_on_progress));
++
++}
++
+ TEST(DccServiceModeTaskRegister, read_cv_returns_to_idle_after_complete) {
+ 
+     setup();
+-- 
+2.52.0.windows.1
+

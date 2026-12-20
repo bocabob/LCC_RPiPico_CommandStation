@@ -1,0 +1,1341 @@
+<!doctype html>
+<!--
+  The command station's own web page (Phase 17b): its CDI as a form, for managing the station
+  without JMRI. Served gzipped from the firmware (src/web/web_page_gz.h, GENERATED from this file:
+  after any change here run `py tools/build_web.py --fix-array`). Requests: see
+  src/application_callbacks/callbacks_web.h.
+
+  It carries no copy of the station's layout: it reads /cdi.xml and draws the form from it, and
+  reads and writes configuration memory (space 0xFD) through /mem as LCC's Memory Configuration
+  Protocol does. Only the bytes of the fields changed are written, then read back.
+
+  Firmware update (Phase 17d): a .bin dropped or picked here is read in the browser, its identity
+  marker (src/firmware_identity.h) shown beside the station's (/info) and refused if it is not for
+  this station; then, after a confirmation, sent in 4 KB pieces to /fw. The station checks the
+  identity again before it takes the image. Whether the file is exactly the image the station runs,
+  and afterwards whether the update took, is told by the image's CRC-32 (/info's "crc", the
+  station's own; here worked out over the file): the marker's build time can be older than the
+  build. Once the station is back with the new firmware, the page loads itself again (/?updated),
+  so what shows is the new firmware's page, which then says the update is done.
+
+  The Screen tab (Phase 20a): the station's display, live. The station sends what its pages draw and
+  this page replays it on a canvas (/draw; src/display/screen_mirror.h has the format), with the
+  browser's own fonts. /#screen opens straight on it; the settings are read only when Settings is
+  first shown, and the screen is asked for only while its tab shows. With the station's Web Screen
+  setting View and Touch (Phase 20b), a finger or the mouse on the canvas works the station as a
+  finger on its panel does: the finger's state goes with each /draw request.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Command Station</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #ffffff; --fg: #1b1f24; --muted: #5b6470; --line: #d5dae0; --panel: #f4f6f8;
+  --accent: #1f5fbf; --accent-fg: #ffffff; --changed: #fff2bf; --bad: #c62828; --ok: #2e7d32;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #14171a; --fg: #e6e9ec; --muted: #9aa3ad; --line: #2e343a; --panel: #1b1f23;
+    --accent: #5b9bff; --accent-fg: #0b1220; --changed: #4b3f10; --bad: #ff6b6b; --ok: #6cc070;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+header { padding: 14px 16px 10px; max-width: 760px; margin: 0 auto; }
+h1 { font-size: 1.3rem; margin: 0; }
+.sub { color: var(--muted); font-size: .875rem; overflow-wrap: anywhere; }
+#bar { position: sticky; top: 0; z-index: 1; background: var(--bg); border-bottom: 1px solid var(--line); }
+#bar > div { max-width: 760px; margin: 0 auto; padding: 8px 16px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+#status { flex: 1 1 220px; font-size: .875rem; color: var(--muted); }
+#status.bad { color: var(--bad); }
+#status.ok { color: var(--ok); }
+main, #commands { max-width: 760px; margin: 0 auto; padding: 4px 16px; }
+#commands { padding-bottom: 48px; }
+details { border: 1px solid var(--line); border-radius: 8px; margin: 10px 0; background: var(--panel); }
+summary { cursor: pointer; padding: 10px 12px; font-weight: 600; }
+details > div { padding: 0 12px 10px; }
+fieldset { border: 1px solid var(--line); border-radius: 6px; margin: 10px 0; padding: 6px 10px; min-width: 0; }
+legend { font-weight: 600; padding: 0 4px; }
+.desc { color: var(--muted); font-size: .8125rem; margin: 2px 0 6px; }
+.field { margin: 10px 0; }
+.field label { display: block; font-weight: 500; margin-bottom: 2px; }
+.row { display: flex; gap: 6px; }
+input, select { font: inherit; width: 100%; padding: 7px 9px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); min-width: 0; }
+.changed input, .changed select { background: var(--changed); }
+.bad input, .bad select { border-color: var(--bad); }
+.msg { font-size: .8125rem; color: var(--bad); }
+.msg.note { color: var(--muted); }
+button { font: inherit; padding: 7px 14px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); color: var(--fg); cursor: pointer; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
+button.danger { color: var(--bad); }
+button:disabled { opacity: .5; cursor: default; }
+.buttons { display: flex; gap: 8px; flex-wrap: wrap; }
+.drop { display: block; border: 2px dashed var(--line); border-radius: 8px; padding: 18px 12px; margin: 8px 0; text-align: center; cursor: pointer; color: var(--muted); }
+.drop.over { border-color: var(--accent); color: var(--fg); }
+.drop input { display: none; }
+dl.ident { margin: 8px 0; font-size: .875rem; overflow-wrap: anywhere; }
+dl.ident dt { font-weight: 600; }
+dl.ident dd { margin: 0 0 6px; }
+progress { width: 100%; margin: 8px 0; }
+#tabs { max-width: 760px; margin: 0 auto; padding: 0 16px 10px; display: flex; gap: 8px; }
+#tabs button.active { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
+#tab-screen { max-width: 1024px; margin: 0 auto; padding: 0 8px 16px; }
+/* screenFit() sets the canvas's size: the whole screen in view, whatever the window's shape. */
+#screen { display: block; margin: 0 auto; width: 100%; height: auto; background: #000; user-select: none; -webkit-user-select: none; }
+/* A short window (a phone held sideways): the Screen tab drops the heading to leave the display room. */
+@media (max-height: 560px) {
+  body.screen-on header { display: none; }
+  body.screen-on #tabs { padding-top: 6px; padding-bottom: 6px; }
+}
+#screen.touch { touch-action: none; cursor: pointer; }
+#screen-note { min-height: 1.5em; padding-top: 4px; }
+#address a { color: var(--accent); }
+#screen-mode { min-height: 1.5em; }          /* both lines' room is kept, so the canvas's fit holds */
+#screen-mode.taken { color: var(--bad); }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title">Command Station</h1>
+  <div class="sub" id="ident"></div>
+  <div class="sub" id="address" hidden></div>
+</header>
+<nav id="tabs" hidden>
+  <button id="tab-settings-btn">Settings</button>
+  <button id="tab-screen-btn">Screen</button>
+</nav>
+<div id="tab-screen" hidden>
+  <canvas id="screen" width="1024" height="600"></canvas>
+  <div class="sub" id="screen-note" role="status"></div>
+  <div class="sub" id="screen-mode"></div>
+</div>
+<div id="tab-settings" hidden>
+<div id="bar"><div>
+  <button id="save" class="primary" disabled>Save changes</button>
+  <button id="reload">Reload</button>
+  <span id="status" role="status" aria-live="polite">Loading…</span>
+</div></div>
+<main id="main"></main>
+<section id="commands" hidden>
+  <details>
+    <summary>Restart and reset</summary>
+    <div>
+      <p class="desc">The same as the console's reboot, cfgdefaults and factoryreset. Each asks first.</p>
+      <div class="buttons">
+        <button data-do="reboot">Reboot</button>
+        <button data-do="defaults">Config defaults</button>
+        <button data-do="factoryreset" class="danger">Factory reset</button>
+      </div>
+    </div>
+  </details>
+  <details id="fw-box">
+    <summary>Firmware update</summary>
+    <div>
+      <p class="desc" id="fw-note"></p>
+      <div id="fw-ui" hidden>
+        <label class="drop" id="fw-drop">
+          <input type="file" id="fw-file">
+          <span id="fw-drop-text">Drop the firmware's .bin file here, or tap to choose it</span>
+        </label>
+        <dl class="ident" id="fw-compare" hidden>
+          <dt>The file</dt><dd id="fw-theirs"></dd>
+          <dt>This station runs</dt><dd id="fw-ours"></dd>
+        </dl>
+        <div class="msg" id="fw-msg"></div>
+        <progress id="fw-progress" max="1" value="0" hidden></progress>
+        <div class="buttons">
+          <button id="fw-go" class="primary" disabled>Upload and restart</button>
+          <button id="fw-cancel" hidden>Cancel</button>
+        </div>
+      </div>
+    </div>
+  </details>
+</section>
+</div>
+<script>
+'use strict';
+
+const MAX = 64;                    // one /mem read or write: an LCC datagram's worth
+const SPACE = '253';               // configuration memory (0xFD): the only space /mem reaches
+
+const $ = (id) => document.getElementById(id);
+const main = $('main');
+const saveBtn = $('save');
+const reloadBtn = $('reload');
+let fields = [];                   // every value on the form (see makeField)
+let info = {};                     // the station's /info
+
+const QUESTIONS = {
+  reboot: 'Reboot the command station? It restarts at once, with the main track off.',
+  defaults: 'Settings back to their defaults? Kept: the node name, the remembered locomotives, ' +
+            'the WiFi settings, the USB port, the Web Page and Web Screen settings and the Accessory Map\'s lines. ' +
+            'Takes effect at once.',
+  factoryreset: 'Factory reset? Everything goes back to its defaults, the remembered locomotives and ' +
+                'the WiFi settings too, then the station reboots. It will not come back on this ' +
+                'network until its WiFi is set again. The node ID is kept.'
+};
+
+// ---- Small helpers ------------------------------------------------------------------------
+
+function el(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === false || v === null || v === undefined) continue;
+    if (k === 'class') e.className = v; else e.setAttribute(k, v === true ? '' : v);
+  }
+  e.append(...kids);
+  return e;
+}
+
+// The text of an XML element's first child called `name`, or ''.
+function child(node, name) {
+  for (const c of node.children) if (c.tagName === name) return c;
+  return null;
+}
+function text(node, name) {
+  const c = child(node, name);
+  return c ? c.textContent.trim() : '';
+}
+
+function setStatus(msg, kind) {
+  const s = $('status');
+  s.textContent = msg;
+  s.className = kind || '';
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const toHex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+const fromHex = (s) => Uint8Array.from(s.trim().match(/../g) || [], (h) => parseInt(h, 16));
+const same = (a, b) => a && b && a.length === b.length && a.every((x, i) => x === b[i]);
+
+// A request to the station. 503 means it is busy (the programming track): try again shortly. A
+// request lost on the way (WiFi) is sent again `retries` times: a /mem read or write is the same
+// the second time, a /cmd is not, so it gets none.
+async function http(method, url, body, retries = 3) {
+  for (let attempt = 0; ; attempt++) {
+    let r;
+    try {
+      r = await fetch(url, { method, body, cache: 'no-store' });
+    } catch (e) {
+      if (attempt < retries) { await sleep(500); continue; }
+      throw new Error('no answer from the station');
+    }
+    const t = await r.text();
+    if (r.status === 503 && attempt < 30) { await sleep(300); continue; }
+    if (!r.ok) throw new Error(t.trim() || `${r.status} ${r.statusText}`);
+    return t;
+  }
+}
+
+async function readBytes(addr, len) {
+  const out = new Uint8Array(len);
+  for (let o = 0; o < len; o += MAX) {
+    const n = Math.min(MAX, len - o);
+    out.set(fromHex(await http('GET', `/mem?addr=${addr + o}&len=${n}`)).subarray(0, n), o);
+  }
+  return out;
+}
+
+async function writeBytes(addr, bytes) {
+  for (let o = 0; o < bytes.length; o += MAX) {
+    await http('POST', `/mem?addr=${addr + o}`, toHex(bytes.subarray(o, o + MAX)));
+  }
+}
+
+// ---- Values: bytes <-> what the form shows ---------------------------------------------------
+// Ints are big-endian, as on LCC; signed only when the CDI's minimum is below zero.
+
+function decode(f, b) {
+  switch (f.kind) {
+    case 'int': {
+      let v = 0n;
+      for (const x of b) v = (v << 8n) | BigInt(x);
+      if (f.signed && b.length && (b[0] & 0x80)) v -= 1n << BigInt(8 * b.length);
+      return v.toString();
+    }
+    case 'string': {
+      const end = b.indexOf(0);
+      return new TextDecoder().decode(end < 0 ? b : b.subarray(0, end));
+    }
+    case 'eventid':
+      return Array.from(b, (x) => x.toString(16).padStart(2, '0').toUpperCase()).join('.');
+    case 'float': {
+      const v = new DataView(b.buffer, b.byteOffset, b.length);
+      return String(b.length === 8 ? v.getFloat64(0) : v.getFloat32(0));
+    }
+  }
+  return '';
+}
+
+// The bytes for what the form shows now; throws an Error with the reason if it cannot be stored.
+function encode(f) {
+  const s = f.input.value;
+  const b = new Uint8Array(f.size);
+  switch (f.kind) {
+    case 'int': {
+      if (!/^\s*-?\d+\s*$/.test(s)) throw new Error('a whole number');
+      let v = BigInt(s.trim());
+      const bits = BigInt(8 * f.size);
+      const lo = f.min !== null ? f.min : (f.signed ? -(1n << (bits - 1n)) : 0n);
+      const hi = f.max !== null ? f.max : (f.signed ? (1n << (bits - 1n)) - 1n : (1n << bits) - 1n);
+      if (v < lo || v > hi) throw new Error(`${lo} to ${hi}`);
+      if (v < 0n) v += 1n << bits;
+      for (let i = f.size - 1; i >= 0; i--) { b[i] = Number(v & 0xFFn); v >>= 8n; }
+      return b;
+    }
+    case 'string': {
+      const t = new TextEncoder().encode(s);
+      if (t.length > f.size - 1) throw new Error(`at most ${f.size - 1} characters`);
+      b.set(t);
+      return b;
+    }
+    case 'eventid': {
+      const h = s.replace(/[.\s:-]/g, '');
+      if (!/^[0-9a-fA-F]{16}$/.test(h)) throw new Error('eight bytes in hex, e.g. 05.01.01.01.94.02.00.01');
+      b.set(fromHex(h));
+      return b;
+    }
+    case 'float': {
+      const v = Number(s);
+      if (s.trim() === '' || !Number.isFinite(v)) throw new Error('a number');
+      const d = new DataView(b.buffer);
+      if (f.size === 8) d.setFloat64(0, v); else d.setFloat32(0, v);
+      return b;
+    }
+  }
+  return b;
+}
+
+// Puts stored bytes on the form.
+function show(f, b) {
+  const v = decode(f, b);
+  if (f.input.tagName === 'SELECT' && ![...f.input.options].some((o) => o.value === v)) {
+    f.input.append(el('option', { value: v }, `(stored value ${v})`));
+  }
+  f.input.value = v;
+}
+
+// Marks a field changed or not valid, and counts the changes for the Save button.
+function check(f) {
+  f.msg.textContent = '';
+  f.msg.className = 'msg';
+  try {
+    f.pending = encode(f);
+    f.bad = false;
+    f.changed = !same(f.pending, f.orig);
+  } catch (e) {
+    f.pending = null;
+    f.bad = true;
+    f.changed = true;
+    f.msg.textContent = e.message;
+  }
+  f.wrap.classList.toggle('changed', f.changed);
+  f.wrap.classList.toggle('bad', f.bad);
+  const n = fields.filter((x) => x.changed).length;
+  saveBtn.disabled = n === 0;
+  saveBtn.textContent = n ? `Save ${n} change${n === 1 ? '' : 's'}` : 'Save changes';
+}
+
+// ---- The form, from the CDI -------------------------------------------------------------------
+
+function makeField(kind, e, addr, size, seg) {
+  const id = 'f' + fields.length;
+  const name = text(e, 'name') || kind;
+  const desc = text(e, 'description');
+  const f = { kind, addr, size, seg, name, orig: null, pending: null, changed: false, bad: false,
+              min: null, max: null, signed: false };
+  let input;
+
+  if (kind === 'int') {
+    if (text(e, 'min') !== '') f.min = BigInt(text(e, 'min'));
+    if (text(e, 'max') !== '') f.max = BigInt(text(e, 'max'));
+    f.signed = f.min !== null && f.min < 0n;
+    const map = child(e, 'map');
+    if (map) {
+      input = el('select', { id });
+      for (const r of map.children) {
+        if (r.tagName === 'relation') input.append(el('option', { value: text(r, 'property') }, text(r, 'value')));
+      }
+    } else {
+      input = el('input', { id, type: 'number', inputmode: 'numeric', step: 1,
+                            min: f.min !== null ? String(f.min) : null, max: f.max !== null ? String(f.max) : null });
+    }
+  } else if (kind === 'string') {
+    const secret = /password|passphrase/i.test(name);
+    input = el('input', { id, type: secret ? 'password' : 'text', maxlength: size - 1,
+                          autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false' });
+  } else if (kind === 'eventid') {
+    input = el('input', { id, type: 'text', placeholder: '05.01.01.01.94.02.00.00', spellcheck: 'false' });
+  } else {
+    input = el('input', { id, type: 'text', inputmode: 'decimal' });
+  }
+
+  f.input = input;
+  f.msg = el('div', { class: 'msg' });
+  input.addEventListener('input', () => check(f));
+  input.addEventListener('change', () => check(f));
+
+  let control = input;
+  if (input.type === 'password') {
+    const showBtn = el('button', { type: 'button' }, 'Show');
+    showBtn.addEventListener('click', () => {
+      const hidden = input.type === 'password';
+      input.type = hidden ? 'text' : 'password';
+      showBtn.textContent = hidden ? 'Hide' : 'Show';
+    });
+    control = el('div', { class: 'row' }, input, showBtn);
+  }
+
+  f.wrap = el('div', { class: 'field' }, el('label', { for: id }, name), control);
+  if (desc) f.wrap.append(el('div', { class: 'desc' }, desc));
+  f.wrap.append(f.msg);
+  fields.push(f);
+  return f.wrap;
+}
+
+// Lays out a segment's or group's elements from `addr` on (CDI addressing: each element follows
+// the last, after its `offset`; a replicated group repeats its contents). Returns the next address.
+function walk(node, addr, box, seg) {
+  for (const e of node.children) {
+    const t = e.tagName;
+    if (!['group', 'int', 'string', 'eventid', 'float'].includes(t)) continue;
+    addr += parseInt(e.getAttribute('offset') || '0', 10);
+    if (t === 'group') {
+      const rep = parseInt(e.getAttribute('replication') || '1', 10);
+      const name = text(e, 'name');
+      const desc = text(e, 'description');
+      const repname = text(e, 'repname') || name;
+      let outer = box;
+      if (name || desc) {
+        outer = el('fieldset', {}, el('legend', {}, name || ''));
+        if (desc) outer.append(el('div', { class: 'desc' }, desc));
+        box.append(outer);
+      }
+      for (let i = 0; i < rep; i++) {
+        let inner = outer;
+        if (rep > 1) {
+          inner = el('fieldset', {}, el('legend', {}, `${repname} ${i + 1}`));
+          outer.append(inner);
+        }
+        addr = walk(e, addr, inner, seg);
+      }
+    } else {
+      const size = parseInt(e.getAttribute('size') || (t === 'eventid' ? '8' : t === 'float' ? '4' : '1'), 10);
+      box.append(makeField(t, e, addr, size, seg));
+      addr += size;
+    }
+  }
+  return addr;
+}
+
+function build(cdi, info) {
+  main.textContent = '';
+  fields = [];
+
+  const id = child(cdi, 'identification');
+  const model = id ? text(id, 'model') : '';
+  const parts = [];
+  if (info.nodeId) parts.push(`Node ID ${info.nodeId}`);
+  if (info.host) parts.push(`${info.host}.local`);
+  if (id && text(id, 'hardwareVersion')) parts.push(`hardware ${text(id, 'hardwareVersion')}`);
+  if (id && text(id, 'softwareVersion')) parts.push(`software ${text(id, 'softwareVersion')}`);
+  $('ident').textContent = [model, ...parts].filter(Boolean).join(' · ');
+  showAddress();
+
+  let first = true;
+  for (const seg of cdi.children) {
+    if (seg.tagName !== 'segment' || seg.getAttribute('space') !== SPACE) continue;
+    const name = text(seg, 'name') || 'Settings';
+    const body = el('div');
+    const desc = text(seg, 'description');
+    if (desc) body.append(el('p', { class: 'desc' }, desc));
+    walk(seg, parseInt(seg.getAttribute('origin') || '0', 10), body, name);
+    main.append(el('details', { open: first }, el('summary', {}, name), body));
+    first = false;
+  }
+}
+
+// The station's address as a link, for a bookmark (2026-11-05, the user): Chrome on Android tablets
+// loses the station's .local name, so someone who came by the name can keep the address instead.
+// /info's "ip" is the address this browser reached, the home network's or the station's access point's.
+function showAddress() {
+  const box = $('address');
+  if (!info.ip || info.ip === '0.0.0.0') {
+    box.hidden = true;
+    return;
+  }
+  const url = `http://${info.ip}/${location.hash}`;
+  box.textContent = 'Address: ';
+  box.append(el('a', { href: url }, url));
+  if (location.hostname !== info.ip) box.append(' (bookmark this one: some tablets lose the .local name)');
+  box.hidden = false;
+}
+
+// The heading: the node's own name, once read.
+function showTitle() {
+  const f = fields.find((x) => x.kind === 'string' && /^(node|user) name$/i.test(x.name));
+  const name = f && f.input.value.trim();
+  $('title').textContent = name || 'Command Station';
+  document.title = name ? `${name} — Command Station` : 'Command Station';
+}
+
+// ---- Reading, saving, commands ---------------------------------------------------------------
+
+async function load() {
+  saveBtn.disabled = true;
+  reloadBtn.disabled = true;
+  setStatus('Reading the station…');
+  try {
+    info = JSON.parse(await http('GET', '/info'));
+    $('tabs').hidden = !info.screen;
+    const xml = new DOMParser().parseFromString(await http('GET', '/cdi.xml'), 'application/xml');
+    if (xml.getElementsByTagName('parsererror').length) throw new Error('its CDI did not parse');
+    build(xml.documentElement, info);
+
+    // One read per run of nearby fields, 64 bytes at a time.
+    const sorted = [...fields].sort((a, b) => a.addr - b.addr);
+    let i = 0;
+    while (i < sorted.length) {
+      let j = i;
+      let end = sorted[i].addr + sorted[i].size;
+      while (j + 1 < sorted.length && sorted[j + 1].addr <= end + MAX) {
+        j++;
+        end = Math.max(end, sorted[j].addr + sorted[j].size);
+      }
+      const start = sorted[i].addr;
+      setStatus(`Reading the station… ${start}–${end - 1}`);
+      const bytes = await readBytes(start, end - start);
+      for (let k = i; k <= j; k++) {
+        const f = sorted[k];
+        f.orig = bytes.slice(f.addr - start, f.addr - start + f.size);
+        show(f, f.orig);
+        check(f);
+      }
+      i = j + 1;
+    }
+    showTitle();
+    $('commands').hidden = false;
+    fwShowState();
+    setStatus(`${fields.length} settings read`, 'ok');
+  } catch (e) {
+    setStatus(`Could not read the station: ${e.message}`, 'bad');
+  }
+  reloadBtn.disabled = false;
+}
+
+async function save() {
+  const todo = fields.filter((f) => f.changed);
+  if (todo.some((f) => f.bad)) {
+    setStatus('Correct the fields marked in red first', 'bad');
+    return;
+  }
+  saveBtn.disabled = true;
+  reloadBtn.disabled = true;
+  let wifi = false;
+  // The Web Page setting to Closed (Phase 17d): the station stops serving this page once that
+  // write's reply is out, so it goes last, and nothing is read back after it.
+  const closing = todo.find((f) => f.seg === 'Web Page' && f.pending && f.pending[0] === 2);
+  if (closing) todo.push(...todo.splice(todo.indexOf(closing), 1));
+  try {
+    for (const [n, f] of todo.entries()) {
+      setStatus(`Saving ${n + 1} of ${todo.length}…`);
+      await writeBytes(f.addr, f.pending);
+      if (/wi-?fi/i.test(f.seg)) wifi = true;
+    }
+    if (closing) {
+      for (const f of todo) { f.orig = f.pending; check(f); }
+      saveBtn.disabled = true;
+      setStatus('Saved. The web page is now closed: the station no longer serves it. The display\'s ' +
+                'Settings page, the console (web open) or JMRI opens it again.', 'ok');
+      return;
+    }
+    // Read back: the station corrects a value it cannot use, and says so here.
+    const corrected = [];
+    for (const f of todo) {
+      const wrote = f.pending;
+      f.orig = await readBytes(f.addr, f.size);
+      show(f, f.orig);
+      check(f);
+      if (!same(f.orig, wrote)) {
+        corrected.push(f);
+        f.msg.textContent = 'The station kept this value instead.';
+        f.msg.className = 'msg note';
+      }
+    }
+    showTitle();
+    if (corrected.length) {
+      setStatus(`Saved; the station changed ${corrected.length} of them (see the notes)`, 'bad');
+    } else {
+      setStatus('Saved' + (wifi ? '. The station moves to the new WiFi settings in 3 s, and this page loses it.' : ''), 'ok');
+    }
+  } catch (e) {
+    setStatus(`Not saved: ${e.message}`, 'bad');
+    fields.forEach(check);
+  }
+  reloadBtn.disabled = false;
+}
+
+// After a reboot: wait for the station to answer again (up to `seconds`), then `after` with its
+// /info as text (by default: read the station again).
+async function waitForStation(seconds = 60, after = load) {
+  const start = Date.now();
+  await sleep(3000);
+  while (Date.now() - start < seconds * 1000) {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 3000);
+    try {
+      const r = await fetch('/info', { cache: 'no-store', signal: ctl.signal });
+      clearTimeout(timer);
+      if (r.ok) {
+        return after(await r.text());
+      }
+    } catch (e) {
+      clearTimeout(timer);
+    }
+    setStatus(`Waiting for the station to come back… ${Math.round((Date.now() - start) / 1000)} s`);
+    await sleep(2000);
+  }
+  setStatus('The station has not come back. Reload this page when it is up.', 'bad');
+}
+
+async function command(what) {
+  if (!confirm(QUESTIONS[what])) return;
+  try {
+    await http('POST', `/cmd?do=${what}`, undefined, 0);
+  } catch (e) {
+    setStatus(`Not done: ${e.message}`, 'bad');
+    return;
+  }
+  if (what === 'defaults') {
+    await sleep(500);
+    return load();
+  }
+  setStatus('The station is restarting…');
+  if (what === 'reboot') return waitForStation();
+}
+
+// ---- Firmware update (Phase 17d) --------------------------------------------------------------
+// Every image carries an identity marker: "LCCFW1|maker|model|board=..|chip=..|track=..|hw=..|
+// sw=..|built=..", 0-terminated (src/firmware_identity.cpp). The station runs the same check again.
+
+const FW_PIECE = 4096;             // the most one /fw piece may carry (callbacks_web.cpp)
+const FW_TAG = 'LCCFW' + '1|';     // split, so this page's own text never holds the tag
+const CHIPS = { pico2w: 'Pico 2 W', pico2: 'Pico 2' };
+const BOARDS = { 'node-v3.0': 'v3.0 Node board', 'cs-int-v1': 'integrated board v1', 'cs-int-v2': 'integrated board v2' };
+const TRACKS = { v1c: 'v1C track card', alt3a: 'alt 3 A track drivers', alt5a: 'alt 5 A track drivers', altv2: 'alt v2 track drivers' };
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+let fwFile = null;                 // { name, bytes, marker }
+let fwBusy = false;
+let fwCancel = false;
+let leaving = false;               // the page loads itself again after an update: no "leave page?" 
+
+function parseMarker(s) {
+  const parts = (s || '').split('|');
+  if (parts.length < 3 || parts[0] + '|' !== FW_TAG) return null;
+  const m = { text: s, maker: parts[1], model: parts[2] };
+  for (const p of parts.slice(3)) {
+    const k = p.indexOf('=');
+    if (k > 0) m[p.slice(0, k)] = p.slice(k + 1);
+  }
+  return m.board && m.chip && m.track && m.sw ? m : null;
+}
+
+// The first well-formed marker in the file, or null.
+function findMarker(bytes) {
+  const tag = new TextEncoder().encode(FW_TAG);
+  for (let i = bytes.indexOf(tag[0]); i >= 0; i = bytes.indexOf(tag[0], i + 1)) {
+    let k = 1;
+    while (k < tag.length && bytes[i + k] === tag[k]) k++;
+    if (k < tag.length) continue;
+    let end = i;
+    while (end < bytes.length && end - i < 160 && bytes[end] >= 32 && bytes[end] <= 126) end++;
+    if (bytes[end] !== 0) continue;
+    const m = parseMarker(new TextDecoder().decode(bytes.subarray(i, end)));
+    if (m) return m;
+  }
+  return null;
+}
+
+function describe(m) {
+  return `${m.model} ${m.sw}, ${CHIPS[m.chip] || m.chip}, ${BOARDS[m.board] || m.board}, ` +
+         `${TRACKS[m.track] || m.track}, built ${m.built || '?'}`;
+}
+
+// "20.1" against "20.2": below 0 if a is older.
+function compareVersions(a, b) {
+  const x = a.split('.').map(Number), y = b.split('.').map(Number);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) {
+    const d = (x[i] || 0) - (y[i] || 0);
+    if (d) return d;
+  }
+  return 0;
+}
+
+// __DATE__ " " __TIME__, "Oct 13 2026 15:39:18", as a number to compare; NaN if not that form.
+function builtTime(s) {
+  const p = /^(\w{3}) +(\d+) (\d{4}) (\d+):(\d+):(\d+)$/.exec(s || '');
+  if (!p || MONTHS.indexOf(p[1]) < 0) return NaN;
+  return Date.UTC(+p[3], MONTHS.indexOf(p[1]), +p[2], +p[4], +p[5], +p[6]);
+}
+
+// CRC-32 (the IEEE one, as zlib and the station compute it), as 8 hex digits.
+let crcTable = null;
+function crc32(bytes) {
+  if (!crcTable) {
+    crcTable = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = (c & 1) ? 0xEDB88320 ^ (c >>> 1) : c >>> 1;
+      crcTable[n] = c >>> 0;
+    }
+  }
+  let crc = 0xFFFFFFFF;
+  for (let i = 0; i < bytes.length; i++) crc = crcTable[(crc ^ bytes[i]) & 0xFF] ^ (crc >>> 8);
+  return ((crc ^ 0xFFFFFFFF) >>> 0).toString(16).padStart(8, '0');
+}
+
+// Whether the file is the very image the station runs: its CRC-32 against the station's, or, from a
+// station that does not report one, the identity markers.
+function sameImage(file, ours) {
+  if (info.crc) return file.crc === info.crc;
+  return !!(file.marker && ours && file.marker.text === ours.text);
+}
+
+// An earlier version, or an earlier build time (which can lag the build: firmware_identity.h).
+function olderThan(m, ours) {
+  return compareVersions(m.sw, ours.sw) < 0 || builtTime(m.built) < builtTime(ours.built);
+}
+
+// Why the file cannot go on this station, or '' if it can: the station's own order of checks.
+function refusal(m, ours) {
+  if (!m) return 'This file has no firmware identity: it is not firmware for this station, or it was built before Phase 17d, when images had none. The station refuses such a file from JMRI too; going back to one takes USB.';
+  if (!ours) return 'The station did not say what it runs.';
+  if (m.maker !== ours.maker || m.model !== ours.model) return `This file is for another product (${m.maker} ${m.model}).`;
+  if (m.board !== ours.board) return `This file is for another board (${BOARDS[m.board] || m.board}); this station is a ${BOARDS[ours.board] || ours.board}.`;
+  if (m.chip !== ours.chip) return `This file is for the ${CHIPS[m.chip] || m.chip}; this station has a ${CHIPS[ours.chip] || ours.chip}.` +
+                                   (ours.chip === 'pico2w' ? ' Without WiFi the station would lose this page.' : '');
+  if (m.track !== ours.track) return `This file is for other track hardware (${TRACKS[m.track] || m.track}), not this station's ${TRACKS[ours.track] || ours.track}.`;
+  return '';
+}
+
+function fwMessage(msg, kind) {
+  const e = $('fw-msg');
+  e.textContent = msg;
+  e.className = 'msg' + (kind === 'note' ? ' note' : '');
+}
+
+// What the section offers, from /info.
+function fwShowState() {
+  const note = $('fw-note');
+  const ui = $('fw-ui');
+  const ours = parseMarker(info.fw);
+  ui.hidden = true;
+  if (info.web !== 'open') {
+    note.textContent = 'Firmware update from this page is off: the station\'s Web Page setting is Settings Only.';
+  } else if (!info.upgrade) {
+    note.textContent = 'This station cannot take a firmware update: it has no room for one in its file system (its console says why at boot).';
+  } else if (!ours) {
+    note.textContent = 'The station did not say what firmware it runs, so a file cannot be checked against it.';
+  } else {
+    note.textContent = `This station runs ${describe(ours)}. A file for it is checked here and again by the ` +
+                       'station. During the update the main track is off; the station then restarts into the new firmware.' +
+                       (info.session === 'lcc' ? ' JMRI is updating this station now: wait for it to finish.' :
+                        info.session === 'web' ? ' A firmware upload from a browser is under way.' : '');
+    ui.hidden = false;
+    $('fw-ours').textContent = describe(ours) + (info.crc ? `; checksum ${info.crc}` : '');
+  }
+  fwUpdateButton();
+}
+
+function fwUpdateButton() {
+  const ours = parseMarker(info.fw);
+  $('fw-go').disabled = fwBusy || !fwFile || !!refusal(fwFile.marker, ours) || info.session === 'lcc';
+}
+
+async function fwPick(file) {
+  if (!file || fwBusy) return;
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const marker = findMarker(bytes);
+  const ours = parseMarker(info.fw);
+  fwFile = { name: file.name, bytes, marker, crc: crc32(bytes) };
+  $('fw-drop-text').textContent = `${file.name}, ${Math.round(bytes.length / 1024)} KB. Drop or tap for another file.`;
+  $('fw-compare').hidden = false;
+  $('fw-theirs').textContent = (marker ? describe(marker) : 'no firmware identity') + `; checksum ${fwFile.crc}`;
+  let why = refusal(marker, ours);
+  if (!why && info.room && bytes.length > info.room) {
+    why = `The file is larger than the room the station has for it (${Math.round(info.room / 1024)} KB).`;
+  }
+  if (why) {
+    fwFile.marker = null;              // keeps the button off
+    fwMessage(why);
+  } else if (sameImage(fwFile, ours)) {
+    fwMessage(info.crc ? 'This is exactly the firmware the station runs (the same checksum).'
+                       : 'This is the firmware the station runs already.', 'note');
+  } else if (olderThan(marker, ours)) {
+    fwMessage('This file looks OLDER than the firmware the station runs (an earlier version or build time).');
+  } else {
+    fwMessage('This file is for this station.', 'note');
+  }
+  fwUpdateButton();
+}
+
+async function fwUpload() {
+  const ours = parseMarker(info.fw);
+  const m = fwFile && fwFile.marker;
+  if (!m || refusal(m, ours)) return;
+
+  const same = sameImage(fwFile, ours);
+  const older = !same && olderThan(m, ours);
+  let question = `Update the station's firmware?\n\nNow: ${describe(ours)}\nNew: ${describe(m)}\n\n` +
+                 'The main track goes off during the update, and the station restarts into the new firmware; ' +
+                 'JMRI\'s connection through the station drops until it is back.';
+  if (older) question = 'This file looks OLDER than the firmware the station runs.\n\n' + question;
+  if (same) question = 'This is the very firmware the station runs already: install it again?\n\n' + question;
+  if (fields.some((f) => f.changed)) question += '\n\nChanges not saved on this page are lost.';
+  if (!confirm(question)) return;
+  if (older && !confirm('Install the older firmware anyway?')) return;
+
+  const bytes = fwFile.bytes;
+  const bar = $('fw-progress');
+  fwBusy = true;
+  fwCancel = false;
+  fwUpdateButton();
+  saveBtn.disabled = true;
+  reloadBtn.disabled = true;
+  $('fw-cancel').hidden = false;
+  bar.hidden = false;
+  bar.value = 0;
+  fwMessage('', 'note');
+
+  try {
+    for (let off = 0; off < bytes.length; off += FW_PIECE) {
+      if (fwCancel) {
+        await http('POST', '/fw?do=abort', undefined, 1).catch(() => {});
+        throw new Error('cancelled; the station gave the main track back');
+      }
+      await http('POST', `/fw?offset=${off}`, bytes.slice(off, off + FW_PIECE));
+      bar.value = Math.min(1, (off + FW_PIECE) / bytes.length);
+      setStatus(`Uploading the firmware… ${Math.round(Math.min(off + FW_PIECE, bytes.length) / 1024)} of ${Math.round(bytes.length / 1024)} KB`);
+    }
+    $('fw-cancel').hidden = true;
+    setStatus('Checking the file and staging it…');
+    await http('POST', `/fw?do=commit&size=${bytes.length}`, undefined, 0);
+  } catch (e) {
+    fwBusy = false;
+    $('fw-cancel').hidden = true;
+    bar.hidden = true;
+    fwMessage(`Not updated: ${e.message}`);
+    setStatus('Firmware not updated', 'bad');
+    reloadBtn.disabled = false;
+    fields.forEach(check);
+    fwUpdateButton();
+    return;
+  }
+
+  const wanted = m.text;
+  const wantedCrc = fwFile.crc;
+  setStatus('The station is restarting into the new firmware…');
+  fwMessage('Uploaded. The station copies the new firmware into place and restarts; this takes up to a minute.', 'note');
+  await waitForStation(120, async (answer) => {
+    let now = {};
+    try { now = JSON.parse(answer); } catch (e) { /* treated as not the new firmware */ }
+    // The checksum says exactly whether the station now runs the file; a station whose firmware
+    // reports none (from before the checksum) is judged by its identity marker.
+    if (now.crc !== undefined ? now.crc === wantedCrc : now.fw === wanted) {
+      // The new firmware's own page, which may differ from this one: it says the update is done.
+      leaving = true;
+      location.replace('/?updated');
+      return;
+    }
+    fwBusy = false;
+    fwFile = null;
+    bar.hidden = true;
+    $('fw-compare').hidden = true;
+    $('fw-drop-text').textContent = 'Drop the firmware\'s .bin file here, or tap to choose it';
+    await load();
+    fwMessage('The station came back with its old firmware: the new one did not take. Its console may say why.');
+    setStatus('Firmware not updated', 'bad');
+  });
+  fwBusy = false;
+}
+
+// Loaded again after an update (/?updated): say so, once.
+function fwAfterReload() {
+  if (!new URLSearchParams(location.search).has('updated')) return;
+  history.replaceState(null, '', location.pathname);
+  const ours = parseMarker(info.fw);
+  if (!ours) return;
+  $('fw-box').open = true;
+  fwMessage(`Done: the station now runs ${describe(ours)}` + (info.crc ? `; checksum ${info.crc}.` : '.'), 'note');
+  setStatus('Firmware updated', 'ok');
+  $('fw-box').scrollIntoView({ block: 'nearest' });
+}
+
+const fileInput = $('fw-file');
+const drop = $('fw-drop');
+fileInput.addEventListener('change', () => fwPick(fileInput.files[0]));
+drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('over'); });
+drop.addEventListener('dragleave', () => drop.classList.remove('over'));
+drop.addEventListener('drop', (e) => {
+  e.preventDefault();
+  drop.classList.remove('over');
+  fwPick(e.dataTransfer.files[0]);
+});
+$('fw-go').addEventListener('click', fwUpload);
+$('fw-cancel').addEventListener('click', () => { fwCancel = true; });
+
+saveBtn.addEventListener('click', save);
+reloadBtn.addEventListener('click', () => {
+  if (!fields.some((f) => f.changed) || confirm('Discard the changes not saved yet?')) load();
+});
+for (const b of document.querySelectorAll('#commands button')) {
+  b.addEventListener('click', () => command(b.dataset.do));
+}
+window.addEventListener('beforeunload', (e) => {
+  if (!leaving && (fwBusy || fields.some((f) => f.changed))) e.preventDefault();
+});
+
+// ---- The Screen tab (Phase 20a) ---------------------------------------------------------------
+// GET /draw?since=N gives what the station's pages have drawn since position N, as commands
+// (src/display/screen_mirror.h has the format and the command numbers). They are drawn on off-screen
+// canvases, one for each of the station's drawing pages, as the display controller draws on its own,
+// and the page it shows is copied to the visible canvas after each reply. A string comes with the
+// box the station worked out for it, in its own font's widths, so everything lands where it does
+// on the panel, whatever font this browser has.
+
+const SCREEN_IDLE_MS = 150;        // nothing new: ask again after this long
+const SCREEN_FINGER_MS = 50;       // (20b) ... or this long, while a finger is down
+const SCREEN_RETRY_MS = 1000;      // no answer: after this long, and start over
+const SCREEN_ANSWER_MS = 5000;     // a request unanswered this long is given up: the station is gone or has lost it
+const SCREEN_HEAD = 10;
+const SCREEN_FLAG_TOUCH = 0x02;    // (20b) the head's flags: the station allows touch
+const SCREEN_FLAG_TAKEN = 0x04;    //   this browser's finger is not the one it follows
+
+const screenView = $('screen').getContext('2d', { alpha: false });
+const screenDecoder = new TextDecoder();
+let screenPages = [];              // the station's drawing pages, each a 2D context, made when first used
+let screenComposite = null;        // the off-screen copy between composite begin and end
+let screenBox = null;              // [x, y, w, h] during a composite, else null
+let screenDrawOn = 0;              // the page drawn on
+let screenShown = 0;               // the page shown
+let screenSince = null;            // where to ask from; null: start over
+let screenRun = 0;                 // told apart so that a reply to an earlier run of asking is dropped
+let screenTimer = 0;
+let screenStuck = 0;               // when the picture stopped updating; 0: it is updating
+let screenAsking = 0;              // requests under way
+
+// The finger (Phase 20b). Each request says its state; every touch-down and every lift is sent at
+// least once, in order, so a tap quicker than a request still reaches the station as both.
+const screenBrowser = 1 + Math.floor(Math.random() * 0x7ffffffe);   // tells this page's finger from others'
+let screenTouch = null;            // the station allows touch (its last reply's head); null: not heard yet
+let screenTaken = false;           // the station follows another finger than this page's
+let fingerTouch = 0;               // touches so far
+let fingerDown = false;            // a finger, or the mouse's button, is down on the screen
+let fingerX = 0;                   // where, in the screen's pixels
+let fingerY = 0;
+let fingerPointer = null;          // the pointer followed
+let fingerSends = [];              // states still to send: { t, down, x, y }
+
+function screenContext() {
+  const c = document.createElement('canvas');
+  c.width = $('screen').width;
+  c.height = $('screen').height;
+  return c.getContext('2d', { alpha: false });
+}
+
+function screenPage(n) {
+  if (!screenPages[n]) screenPages[n] = screenContext();
+  return screenPages[n];
+}
+
+function screenSize(w, h) {
+  const view = $('screen');
+  if (view.width === w && view.height === h) return;
+  view.width = w;
+  view.height = h;
+  screenPages = [];
+  screenComposite = null;
+  screenFit();
+}
+
+// The canvas as large as fits both the window's width and the height left below the tabs, in the
+// screen's shape, so all of it is in view without scrolling (2026-11-05, the user: a phone or tablet
+// turned sideways cut it off, and with touch on, a swipe on the canvas is a finger, not a scroll).
+function screenFit() {
+  const view = $('screen');
+  if ($('tab-screen').hidden) return;
+  const box = $('tab-screen');
+  const style = getComputedStyle(box);
+  const pad = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight);
+  const top = view.getBoundingClientRect().top + window.scrollY;
+  const below = $('screen-note').offsetHeight + $('screen-mode').offsetHeight + parseFloat(style.paddingBottom);
+  const across = box.clientWidth - pad;
+  const room = Math.min(across, (window.innerHeight - top - below) * view.width / view.height);
+  const w = Math.floor(Math.max(room, Math.min(240, across)));   // never too small to use
+  view.style.width = `${w}px`;
+  view.style.height = `${Math.round(w * view.height / view.width)}px`;
+}
+
+window.addEventListener('resize', screenFit);
+
+function color565(c) {
+  return `rgb(${((c >> 11) & 31) * 255 / 31 | 0},${((c >> 5) & 63) * 255 / 63 | 0},${(c & 31) * 255 / 31 | 0})`;
+}
+
+function screenText(g, x, y, w, h, fg, bg, font, align, text) {
+  if (fg !== bg) {
+    g.fillStyle = color565(bg);
+    g.fillRect(x, y, w, h);
+  }
+  g.fillStyle = color565(fg);
+  // Sizes that come closest to the panel's fonts' widths: 2, 4 and the Console's ROM font (16).
+  g.font = font === 16 ? '14px monospace' : font === 4 ? '25px sans-serif' : '14px sans-serif';
+  g.textBaseline = 'middle';
+  g.textAlign = ['left', 'center', 'right'][align];
+  g.fillText(text, align === 0 ? x : align === 1 ? x + w / 2 : x + w, y + h / 2, w);
+}
+
+function screenScroll(g, x, y, w, h, dx, dy, fill) {
+  const sw = w - Math.abs(dx);
+  const sh = h - Math.abs(dy);
+  if (sw > 0 && sh > 0) {
+    g.drawImage(g.canvas, x + Math.max(0, -dx), y + Math.max(0, -dy), sw, sh, x + Math.max(0, dx), y + Math.max(0, dy), sw, sh);
+  }
+  if (fill === null) return;
+  g.fillStyle = fill;
+  if (dy < 0) g.fillRect(x, y + h + dy, w, -dy);
+  if (dy > 0) g.fillRect(x, y, w, dy);
+  if (dx < 0) g.fillRect(x + w + dx, y, -dx, h);
+  if (dx > 0) g.fillRect(x, y, dx, h);
+}
+
+// One command, its arguments starting at byte `at`, the whole of it ending before byte `end`.
+function screenCommand(v, command, at, end) {
+  const a = (i) => v.getInt16(at + 2 * i, true);
+  const u = (i) => v.getUint16(at + 2 * i, true);
+  const color = (i) => color565(u(i));
+  const page = screenPage(screenDrawOn);
+  const g = screenBox ? screenComposite : page;
+  const rad = (degrees) => degrees * Math.PI / 180;
+
+  switch (command) {
+    case 1:     // fill rect
+      g.fillStyle = color(4);
+      g.fillRect(a(0), a(1), a(2), a(3));
+      break;
+    case 2:     // draw rect: one pixel wide, inside the rectangle, as the library's
+      g.fillStyle = color(4);
+      g.fillRect(a(0), a(1), a(2), 1);
+      g.fillRect(a(0), a(1) + a(3) - 1, a(2), 1);
+      g.fillRect(a(0), a(1), 1, a(3));
+      g.fillRect(a(0) + a(2) - 1, a(1), 1, a(3));
+      break;
+    case 3:     // horizontal line
+      g.fillStyle = color(3);
+      g.fillRect(a(0), a(1), a(2), 1);
+      break;
+    case 4:     // filled triangle. A pixel's center is .5 from its corner, here and below.
+      g.fillStyle = color(6);
+      g.beginPath();
+      g.moveTo(a(0) + .5, a(1) + .5);
+      g.lineTo(a(2) + .5, a(3) + .5);
+      g.lineTo(a(4) + .5, a(5) + .5);
+      g.fill();
+      break;
+    case 5:     // filled circle
+      g.fillStyle = color(3);
+      g.beginPath();
+      g.arc(a(0) + .5, a(1) + .5, a(2) + .5, 0, 2 * Math.PI);
+      g.fill();
+      break;
+    case 6:     // arc: the station's 0 degrees is 6 o'clock, a canvas's 3 o'clock; both clockwise
+      g.strokeStyle = color(6);
+      g.lineWidth = a(2) - a(3) + 1;
+      g.lineCap = u(7) ? 'round' : 'butt';
+      g.beginPath();
+      g.arc(a(0) + .5, a(1) + .5, (a(2) + a(3)) / 2, rad(a(4) + 90), rad(a(5) + 90));
+      g.stroke();
+      break;
+    case 7:     // wide line, with round ends
+      g.strokeStyle = color(5);
+      g.lineWidth = a(4);
+      g.lineCap = 'round';
+      g.beginPath();
+      g.moveTo(a(0) + .5, a(1) + .5);
+      g.lineTo(a(2) + .5, a(3) + .5);
+      g.stroke();
+      break;
+    case 8:     // scroll a rectangle
+      screenScroll(g, a(0), a(1), a(2), a(3), a(4), a(5), u(7) ? color(6) : null);
+      break;
+    case 9:     // draw on this page
+      screenDrawOn = u(0);
+      break;
+    case 10:    // show this page
+      screenShown = u(0);
+      break;
+    case 11:    // composite begin: drawing goes to an off-screen copy of the rectangle
+      if (!screenComposite) screenComposite = screenContext();
+      screenBox = [a(0), a(1), a(2), a(3)];
+      if (u(4)) screenComposite.drawImage(page.canvas, ...screenBox, ...screenBox);
+      break;
+    case 12:    // composite end: the rectangle, onto the page, in one step
+      if (screenBox) page.drawImage(screenComposite.canvas, ...screenBox, ...screenBox);
+      screenBox = null;
+      break;
+    case 13:    // a string
+      screenText(g, a(0), a(1), a(2), a(3), u(4), u(5), u(6), u(7),
+                 screenDecoder.decode(new Uint8Array(v.buffer, at + 16, end - at - 16)));
+      break;
+  }
+}
+
+// A reply. True if it held any commands.
+function screenApply(buffer) {
+  const v = new DataView(buffer);
+  screenSince = v.getUint32(0, true);
+  screenFlags(v.getUint8(4));
+  screenSize(v.getUint16(6, true), v.getUint16(8, true));
+
+  let at = SCREEN_HEAD;
+  while (at < buffer.byteLength) {
+    const len = v.getUint8(at);
+    if (len < 2 || at + len > buffer.byteLength) break;
+    screenCommand(v, v.getUint8(at + 1), at + 2, at + len);
+    at += len;
+  }
+
+  if (buffer.byteLength <= SCREEN_HEAD) return false;
+  screenView.drawImage(screenPage(screenShown).canvas, 0, 0);
+  return true;
+}
+
+// While the picture is not updating, the note says for how long and why, so a tab left like that
+// tells what is wrong (2026-11-05: one stayed on "Reconnecting" after a reboot, which said nothing
+// about why). The first drawing to arrive clears it.
+function screenSay(why, since = Date.now()) {
+  if (!screenStuck) screenStuck = since;
+  $('screen-note').textContent = `Not updating for ${Math.round((Date.now() - screenStuck) / 1000)} s: ${why}`;
+}
+
+// The next request starts over, and the station draws the page again.
+function screenStartOver() {
+  screenSince = null;
+  screenBox = null;
+}
+
+// ---- The finger (Phase 20b) ----
+
+// What the head says about touch: the canvas takes a finger only while the station allows it.
+function screenFlags(flags) {
+  const touch = !!(flags & SCREEN_FLAG_TOUCH);
+  screenTaken = !!(flags & SCREEN_FLAG_TAKEN);
+  if (touch !== screenTouch) {
+    screenTouch = touch;
+    $('screen').classList.toggle('touch', touch);
+    if (!touch) fingerForget();
+  }
+  screenModeSay();
+}
+
+function screenModeSay() {
+  const mode = $('screen-mode');
+  const taken = screenTouch && fingerDown && screenTaken;
+  mode.classList.toggle('taken', taken);
+  mode.textContent = screenTouch === null ? ''
+    : !screenTouch ? 'View only: taps here do nothing (the station\'s Web Screen setting).'
+    : taken ? 'Another finger has the screen (at the panel, or in another browser): lift, and tap again.'
+    : 'Tap, drag and hold here as on the panel.';
+}
+
+// A finger no longer followed here: touch was turned off, or the tab stopped asking.
+function fingerForget() {
+  fingerPointer = null;
+  fingerDown = false;
+  fingerSends = [];
+}
+
+// The finger's state for the next request; `sent` gets what it says, if it must be sent.
+function fingerQuery(sent) {
+  if (!screenTouch) return '';
+  const s = fingerSends.length ? fingerSends[0] : { t: fingerTouch, down: fingerDown, x: fingerX, y: fingerY };
+  if (fingerSends.length) sent.state = s;
+  return `&b=${screenBrowser}&t=${s.t}` + (s.down ? `&f=1&x=${s.x}&y=${s.y}` : '&f=0');
+}
+
+function fingerAt(e) {
+  const view = $('screen');
+  const r = view.getBoundingClientRect();
+  const x = Math.floor((e.clientX - r.left) * view.width / r.width);
+  const y = Math.floor((e.clientY - r.top) * view.height / r.height);
+  return [Math.max(0, Math.min(view.width - 1, x)), Math.max(0, Math.min(view.height - 1, y))];
+}
+
+function fingerSend(state) {
+  fingerSends.push(state);
+  if (fingerSends.length > 16) fingerSends.splice(0, fingerSends.length - 16);   // the station is not answering
+  screenModeSay();
+  // Now, unless a request is under way: this goes with the next one, as soon as that is back.
+  if (!screenAsking && !$('tab-screen').hidden && !document.hidden) {
+    clearTimeout(screenTimer);
+    screenAsk(screenRun);
+  }
+}
+
+$('screen').addEventListener('pointerdown', (e) => {
+  if (!screenTouch || fingerPointer !== null || !e.isPrimary || (e.pointerType === 'mouse' && e.button !== 0)) return;
+  e.preventDefault();
+  fingerPointer = e.pointerId;
+  $('screen').setPointerCapture(e.pointerId);
+  [fingerX, fingerY] = fingerAt(e);
+  fingerTouch = (fingerTouch + 1) & 0xffff;
+  fingerDown = true;
+  fingerSend({ t: fingerTouch, down: true, x: fingerX, y: fingerY });
+});
+
+$('screen').addEventListener('pointermove', (e) => {
+  if (e.pointerId !== fingerPointer) return;
+  [fingerX, fingerY] = fingerAt(e);
+});
+
+function fingerLift(e) {
+  if (e.pointerId !== fingerPointer) return;
+  fingerPointer = null;
+  fingerDown = false;
+  fingerSend({ t: fingerTouch, down: false });
+}
+
+$('screen').addEventListener('pointerup', fingerLift);
+$('screen').addEventListener('pointercancel', fingerLift);
+// A finger held on the canvas (a momentary function) must not open the browser's menu.
+$('screen').addEventListener('contextmenu', (e) => { if (screenTouch) e.preventDefault(); });
+
+async function screenAsk(run) {
+  let wait = SCREEN_IDLE_MS;
+  const asked = Date.now();
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), SCREEN_ANSWER_MS);
+  const sent = {};
+  screenAsking++;
+  try {
+    const query = (screenSince === null ? '' : `&since=${screenSince}`) + fingerQuery(sent);
+    const r = await fetch('/draw' + (query ? '?' + query.slice(1) : ''), { cache: 'no-store', signal: ctl.signal });
+    if (run !== screenRun) return;
+    // The station took the finger, whatever it answers to the rest (a 503 included).
+    if (sent.state && fingerSends[0] === sent.state) fingerSends.shift();
+    if (r.status === 200 && fingerSends.length) wait = 0;
+    else if ((r.status === 200 || r.status === 503) && (fingerSends.length || fingerDown)) wait = SCREEN_FINGER_MS;
+    if (r.status === 200) {
+      const buffer = await r.arrayBuffer();
+      if (run !== screenRun) return;
+      try {
+        if (screenApply(buffer)) {
+          wait = 0;
+          screenStuck = 0;
+          $('screen-note').textContent = '';
+        } else if (screenStuck) {
+          screenSay('connected, waiting for the station to draw');
+        }
+      } catch (e) {
+        console.error('Screen: could not draw what the station sent', e);
+        screenStartOver();
+        screenSay(`could not draw what the station sent (${e.message})`);
+        wait = SCREEN_RETRY_MS;
+      }
+    } else if (r.status === 503) {          // another reply is going out, so just ask again
+      if (screenStuck) screenSay('connected, but the station is busy');
+    } else {
+      // Not shown (403: the Web Screen setting is Off): the station says why, and touch is unknown again.
+      $('screen-note').textContent = (await r.text()).trim();
+      screenTouch = null;
+      $('screen').classList.remove('touch');
+      fingerForget();
+      wait = SCREEN_RETRY_MS;
+    }
+  } catch (e) {
+    if (run !== screenRun) return;
+    screenStartOver();
+    screenSay(e.name === 'AbortError' ? 'no answer from the station' : `cannot reach the station (${e.message})`, asked);
+    wait = SCREEN_RETRY_MS;
+  } finally {
+    clearTimeout(timer);
+    screenAsking--;
+  }
+  screenModeSay();
+  screenTimer = setTimeout(() => screenAsk(run), wait);
+}
+
+function screenStart() {
+  screenStop();
+  screenStartOver();
+  screenStuck = Date.now();
+  $('screen-note').textContent = 'Asking the station for its screen…';
+  screenAsk(screenRun);
+}
+
+// The station lifts a finger that stops being sent (within half a second), so one down here is forgotten.
+function screenStop() {
+  screenRun++;
+  clearTimeout(screenTimer);
+  fingerForget();
+}
+
+// ---- The tabs ----------------------------------------------------------------------------------
+
+let settingsRead = false;
+
+function showTab(name) {
+  // Not during a firmware upload, and not on a station with no display.
+  const screen = name === 'screen' && !!info.screen && !fwBusy;
+  $('tab-screen').hidden = !screen;
+  $('tab-settings').hidden = screen;
+  $('tab-screen-btn').classList.toggle('active', screen);
+  $('tab-settings-btn').classList.toggle('active', !screen);
+  history.replaceState(null, '', screen ? '#screen' : location.pathname + location.search);
+  document.body.classList.toggle('screen-on', screen);
+  showAddress();                       // its link follows the tab
+
+  if (screen) {
+    screenFit();
+    screenStart();
+  } else {
+    screenStop();
+    if (!settingsRead) {
+      settingsRead = true;
+      load().then(fwAfterReload);
+    }
+  }
+}
+
+$('tab-screen-btn').addEventListener('click', () => showTab('screen'));
+$('tab-settings-btn').addEventListener('click', () => showTab('settings'));
+window.addEventListener('hashchange', () => showTab(location.hash === '#screen' ? 'screen' : 'settings'));
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) screenStop();
+  else if (!$('tab-screen').hidden) screenStart();
+});
+
+// /#screen goes straight to the screen, with no need to read the settings first.
+async function start() {
+  if (location.hash === '#screen') {
+    try {
+      info = JSON.parse(await http('GET', '/info'));
+      $('tabs').hidden = !info.screen;
+      $('ident').textContent = info.host ? `${info.host}.local` : '';
+      showAddress();
+    } catch (e) { /* the Settings tab, which says what is wrong */ }
+    showTab('screen');
+  } else {
+    showTab('settings');
+  }
+}
+
+start();
+</script>
+</body>
+</html>

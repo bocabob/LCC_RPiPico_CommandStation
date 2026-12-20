@@ -1,0 +1,98 @@
+From c60d3a2a822ff150af9dc05c0a38b1f40675eba9 Mon Sep 17 00:00:00 2001
+From: Bob <bocabobgamble@gmail.com>
+Date: Sat, 19 Sep 2026 11:49:58 -0400
+Subject: [PATCH 3/7] Command station: send CV/POM packets once (repeat_count 0
+ -> 1)
+
+The POM builders (DccApplicationCommandStationPacket_load_cv_write_pom,
+_load_cv_verify_pom, _load_cv_bit_pom, all through _cv_ops_common()) set
+repeat_count = 0. For a one-shot send
+(DccApplicationCommandStationMainTrack_send_packet) the scheduler treats a
+repeat_count of 0 as "nothing left to send" and _select_one_shot() never
+selects the slot: the packet is accepted (the insert succeeds and occupies
+a slot) but is never transmitted, silently and permanently. The builders in
+this file that already produce genuine one-shot packets, the accessory
+*_stop ones, use repeat_count = 1.
+
+Use repeat_count = 1 for CV/POM ops packets. Observed on hardware: with 0 a
+POM verify never appeared on the track and the decoder never answered; with
+1 it is transmitted once and a RailCom decoder replies with the CV value.
+
+Other builders in this file, and those in dcc_packet_encoder.c, also set
+repeat_count = 0; any of them that is meant to be sent with send_packet()
+has the same problem. An alternative that would cover all of them is to
+treat a repeat_count of 0 as 1 for non-auto-refresh slots in
+DccScheduler_insert().
+
+Adds repeat_count assertions to the CV ops packet tests.
+
+Co-Authored-By: Claude Sonnet 5 <noreply@anthropic.com>
+---
+ src/dcc/dcc_application_command_station_packet.c       | 10 +++++++++-
+ .../dcc_application_command_station_packet_Test.cxx    |  8 ++++++++
+ 2 files changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/src/dcc/dcc_application_command_station_packet.c b/src/dcc/dcc_application_command_station_packet.c
+index 5d051f6..22483d7 100644
+--- a/src/dcc/dcc_application_command_station_packet.c
++++ b/src/dcc/dcc_application_command_station_packet.c
+@@ -191,7 +191,15 @@ static bool _cv_ops_common(dcc_packet_t *packet, dcc_address_t address, dcc_addr
+     _append_xor(packet);
+ 
+     packet->preamble_bits = DCC_PREAMBLE_BITS_OPS;
+-    packet->repeat_count = 0;
++    /* One-shot send (not auto-refresh): the scheduler's _select_one_shot()
++     * skips any non-auto-refresh slot whose repeat_count is 0 -- that is its
++     * "nothing left to send" state (what the count is decremented to after a
++     * real send), not a valid starting value. A CV write / POM verify packet
++     * built with repeat_count = 0 was accepted into a scheduler slot but
++     * never selected for transmission. Matches the accessory-stop builders
++     * (DccApplicationCommandStationPacket_load_accessory_*_stop), which
++     * correctly use repeat_count = 1. */
++    packet->repeat_count = 1;
+ 
+     return true;
+ 
+diff --git a/src/dcc/dcc_application_command_station_packet_Test.cxx b/src/dcc/dcc_application_command_station_packet_Test.cxx
+index 3a2a8b2..800766d 100644
+--- a/src/dcc/dcc_application_command_station_packet_Test.cxx
++++ b/src/dcc/dcc_application_command_station_packet_Test.cxx
+@@ -802,6 +802,8 @@ TEST(DccPacketEncoder, cv_write_ops_short_addr) {
+     bool ok = DccApplicationCommandStationPacket_load_cv_write_pom(&pkt, 3, DCC_ADDRESS_SHORT, 1, 200);
+ 
+     EXPECT_TRUE(ok);
++    /* one-shot packet: the scheduler never sends a packet whose repeat_count is 0 */
++    EXPECT_EQ(pkt.repeat_count, 1);
+     EXPECT_EQ(pkt.data[0], 3);
+     /* CV 1 → wire 0 = 0x000. Instruction: 1110 1100 | 0x00 = 0xEC */
+     EXPECT_EQ(pkt.data[1], 0xEC);
+@@ -863,6 +865,8 @@ TEST(DccPacketEncoder, cv_verify_ops_short_addr) {
+     bool ok = DccApplicationCommandStationPacket_load_cv_verify_pom(&pkt, 3, DCC_ADDRESS_SHORT, 29, 0x25);
+ 
+     EXPECT_TRUE(ok);
++    /* one-shot packet: the scheduler never sends a packet whose repeat_count is 0 */
++    EXPECT_EQ(pkt.repeat_count, 1);
+     EXPECT_EQ(pkt.data[0], 3);
+     /* CV 29 → wire 28 = 0x01C. Instruction: 0xE4 | 0x00 = 0xE4 */
+     EXPECT_EQ(pkt.data[1], 0xE4);
+@@ -883,6 +887,8 @@ TEST(DccPacketEncoder, cv_bit_ops_write_bit3_high) {
+     bool ok = DccApplicationCommandStationPacket_load_cv_bit_pom(&pkt, 3, DCC_ADDRESS_SHORT, 29, 3, true, true);
+ 
+     EXPECT_TRUE(ok);
++    /* one-shot packet: the scheduler never sends a packet whose repeat_count is 0 */
++    EXPECT_EQ(pkt.repeat_count, 1);
+     EXPECT_EQ(pkt.data[0], 3);
+     /* CV 29 → wire 28. Instruction: 0xE8 | 0x00 = 0xE8 */
+     EXPECT_EQ(pkt.data[1], 0xE8);
+@@ -899,6 +905,8 @@ TEST(DccPacketEncoder, cv_bit_ops_verify_bit0_low) {
+     bool ok = DccApplicationCommandStationPacket_load_cv_bit_pom(&pkt, 3, DCC_ADDRESS_SHORT, 1, 0, false, false);
+ 
+     EXPECT_TRUE(ok);
++    /* one-shot packet: the scheduler never sends a packet whose repeat_count is 0 */
++    EXPECT_EQ(pkt.repeat_count, 1);
+     /* Bit byte: 111 0 0 000 = 0xE0 (verify, value=0, position=0) */
+     EXPECT_EQ(pkt.data[3], 0xE0);
+     verify_xor(&pkt);
+-- 
+2.52.0.windows.1
+

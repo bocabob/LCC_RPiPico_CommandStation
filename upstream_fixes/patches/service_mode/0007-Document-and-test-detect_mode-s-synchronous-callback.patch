@@ -1,0 +1,138 @@
+From 1c565411f3a6b7219e79981df802d5b40f9de7c3 Mon Sep 17 00:00:00 2001
+From: Bob <bocabobgamble@gmail.com>
+Date: Wed, 23 Sep 2026 13:23:51 -0400
+Subject: [PATCH 7/7] Document and test detect_mode()'s synchronous-callback
+ asymmetry
+
+Jim Kueneman's review of this PR, commit 3: when direct_verify_bit is NULL,
+detect_mode() cascades into _begin_paged() and returns true unconditionally
+-- if that stage (or a later one it cascades to) then fails to start, or
+there is nothing left to probe, on_detect fires synchronously from inside
+the call, before detect_mode() has returned. The direct-wired path behaves
+differently: a failed start there returns false with no callback at all.
+Jim offered either unifying the two paths or documenting the asymmetry;
+chose to document, since unifying would mean propagating a real start/fail
+result up through the whole _begin_paged() -> _begin_register() ->
+_begin_address() cascade, each of which can also legitimately complete
+synchronously with a genuine "nothing supported" result, not just fail to
+start -- a larger change than could be verified without a way to actually
+run this test suite (no g++/cmake on this machine, same limitation as the
+rest of this series).
+
+Documented directly on detect_mode() itself, and pinned down with two new
+tests: direct_verify_bit failing to start (false, no callback) against all
+four probes unwired (true, on_detect already fired by the time the call
+returns) -- so a future change that unifies the two paths has to touch a
+test, not silently change behavior.
+
+Co-Authored-By: Claude Sonnet 5 <noreply@anthropic.com>
+---
+ src/dcc/dcc_service_mode_task_detect.c        | 20 +++++++
+ src/dcc/dcc_service_mode_task_detect_Test.cxx | 60 +++++++++++++++++++
+ 2 files changed, 80 insertions(+)
+
+diff --git a/src/dcc/dcc_service_mode_task_detect.c b/src/dcc/dcc_service_mode_task_detect.c
+index f6c8015..dc980dd 100644
+--- a/src/dcc/dcc_service_mode_task_detect.c
++++ b/src/dcc/dcc_service_mode_task_detect.c
+@@ -231,6 +231,26 @@ void DccServiceModeTaskDetect_initialize(const interface_dcc_service_mode_task_d
+ 
+ }
+ 
++/* Return value and on_detect timing are NOT symmetric across the two ways this can fail to
++ * really start, by design choice, not oversight -- flagged in Jim Kueneman's review of
++ * upstream PR #2 (2026-09-23), documented here rather than unified (see that PR's discussion
++ * for why: unifying would mean propagating a start/fail result up through the whole
++ * _begin_paged() -> _begin_register() -> _begin_address() cascade, each of which can also
++ * legitimately complete synchronously with a genuine "no modes supported" result, not just
++ * fail to start).
++ *
++ *   - Direct wired, direct_verify_bit() fails to start: returns false, on_detect is NOT
++ *     called. The false return is the only signal.
++ *   - Direct not wired (or every mode unwired, cascading all the way through _begin_paged()/
++ *     _begin_register()/_begin_address()): this function calls the next stage and returns
++ *     true UNCONDITIONALLY. If that stage's own probe then fails to start -- or there is
++ *     nothing left to probe at all -- the resulting _fail()/_finish() call fires on_detect
++ *     SYNCHRONOUSLY, before this function has returned to its own caller.
++ *
++ * A caller that assumes "true means wait for the callback" can therefore see on_detect fire
++ * before it has finished handling this call. See dcc_service_mode_task_detect_Test.cxx's
++ * "Synchronous-callback asymmetry" tests, which pin down both sides so a future change that
++ * unifies this does not silently change behavior. */
+ bool DccServiceModeTaskDetect_detect_mode(dcc_service_mode_task_on_detect_callback_t on_detect) {
+ 
+     if (_context.state != DCC_TASK_DETECT_STATE_IDLE) {
+diff --git a/src/dcc/dcc_service_mode_task_detect_Test.cxx b/src/dcc/dcc_service_mode_task_detect_Test.cxx
+index 5af6e4c..7f6ddb2 100644
+--- a/src/dcc/dcc_service_mode_task_detect_Test.cxx
++++ b/src/dcc/dcc_service_mode_task_detect_Test.cxx
+@@ -472,6 +472,66 @@ TEST(DccServiceModeTaskDetect, nothing_supported_reports_zero_and_no_ack) {
+ 
+ }
+ 
++// ============================================================================
++// Synchronous-callback asymmetry (Jim Kueneman's review of upstream PR #2, 2026-09-23)
++//
++// detect_mode() does not behave the same way when the FIRST probe it tries cannot start.
++// Direct (when wired) is tried directly in detect_mode() itself: if direct_verify_bit() fails
++// to start, detect_mode() resets to IDLE and returns false, with NO on_detect call at all --
++// the caller's "false" return is the only signal. But when direct is NOT wired (or every mode
++// is unwired, cascading all the way to _begin_address()'s "nothing left to probe" case),
++// detect_mode() calls _begin_paged() (or the next stage) and returns true UNCONDITIONALLY --
++// and if THAT stage's own probe fails to start (or there is nothing left to probe), the
++// resulting _fail()/_finish() call fires on_detect SYNCHRONOUSLY, before detect_mode() has
++// even returned to its caller. A caller that assumes "true means wait for the callback" can
++// therefore see on_detect fire before it has finished handling the detect_mode() call itself.
++//
++// Deliberately documented rather than restructured for this PR: Jim offered "return false
++// when the first available stage cannot start" as the alternative, but unifying the two paths
++// would mean propagating a real start/fail result up through the whole _begin_paged() ->
++// _begin_register() -> _begin_address() cascade (each of which can itself legitimately
++// complete synchronously with a genuine result, not just fail to start) -- a larger change
++// than this test suite exercises and riskier to get right without being able to run these
++// tests for real (no g++/cmake on this machine). These two tests pin down the CURRENT,
++// documented behavior on both sides of the asymmetry so a future change that unifies them
++// will have to touch a test, not silently change behavior.
++// ============================================================================
++
++TEST(DccServiceModeTaskDetect, direct_verify_bit_fails_to_start_returns_false_no_callback) {
++
++    setup();
++    direct_verify_bit_return = false;
++
++    EXPECT_FALSE(DccServiceModeTaskDetect_detect_mode(mock_on_detect));
++    EXPECT_EQ(on_detect_count, (uint32_t)0);  /* no callback at all for this path */
++
++    /* A following call must be accepted, not rejected by a stuck state. */
++    direct_verify_bit_return = true;
++    EXPECT_TRUE(DccServiceModeTaskDetect_detect_mode(mock_on_detect));
++
++}
++
++TEST(DccServiceModeTaskDetect, all_modes_unwired_completes_synchronously_before_return) {
++
++    setup();
++    _test_interface.direct_verify_bit = NULL;
++    _test_interface.paged_verify      = NULL;
++    _test_interface.register_verify   = NULL;
++    _test_interface.address_verify    = NULL;
++    DccServiceModeTaskDetect_initialize(&_test_interface);
++
++    /* on_detect has already fired by the time this call returns -- the cascade reaches
++     * _begin_address()'s "nothing left to probe" case, which calls _finish() synchronously,
++     * entirely inside this one call. */
++    bool started = DccServiceModeTaskDetect_detect_mode(mock_on_detect);
++
++    EXPECT_TRUE(started);
++    EXPECT_EQ(on_detect_count, (uint32_t)1);
++    EXPECT_EQ(on_detect_result, DCC_SERVICE_MODE_NO_ACK);
++    EXPECT_EQ(on_detect_modes, (uint8_t)0);
++
++}
++
+ // ============================================================================
+ // Probe targeting
+ // ============================================================================
+-- 
+2.52.0.windows.1
+

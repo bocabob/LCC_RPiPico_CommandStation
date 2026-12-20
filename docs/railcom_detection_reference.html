@@ -1,0 +1,520 @@
+<title>RailCom Detection Reference</title>
+<style>
+  :root {
+    --bg: #f6f7f9;
+    --surface: #ffffff;
+    --ink: #13171c;
+    --muted: #5b6670;
+    --faint: #8b93a0;
+    --line: #d8dce1;
+    --line-strong: #b9c0c9;
+    --copper: #a8551f;
+    --copper-ink: #7a3e15;
+    --teal: #206b69;
+    --teal-soft: #e4f0ef;
+    --copper-soft: #f6e9df;
+    --code-bg: #eef0f3;
+    --shadow: 0 1px 2px rgba(20, 24, 30, 0.04);
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #14181d;
+      --surface: #1b2026;
+      --ink: #e7e9ec;
+      --muted: #9aa3ad;
+      --faint: #6b7480;
+      --line: #2b3138;
+      --line-strong: #3a414a;
+      --copper: #d68a55;
+      --copper-ink: #e6a874;
+      --teal: #6cc3c0;
+      --teal-soft: #1c2c2b;
+      --copper-soft: #2b2119;
+      --code-bg: #20262d;
+      --shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+    }
+  }
+
+  :root[data-theme="dark"] {
+    --bg: #14181d;
+    --surface: #1b2026;
+    --ink: #e7e9ec;
+    --muted: #9aa3ad;
+    --faint: #6b7480;
+    --line: #2b3138;
+    --line-strong: #3a414a;
+    --copper: #d68a55;
+    --copper-ink: #e6a874;
+    --teal: #6cc3c0;
+    --teal-soft: #1c2c2b;
+    --copper-soft: #2b2119;
+    --code-bg: #20262d;
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    background: var(--bg);
+    color: var(--ink);
+    font-family: "IBM Plex Serif", Georgia, "Times New Roman", serif;
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .page {
+    max-width: 780px;
+    margin: 0 auto;
+    padding: 56px 24px 96px;
+  }
+
+  h1, h2, h3, .eyebrow, .doc-meta, .idx a, code, .pin, .tag {
+    font-family: "IBM Plex Sans Condensed", "IBM Plex Sans", system-ui, sans-serif;
+  }
+
+  code, .pin {
+    font-family: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+    font-size: 0.88em;
+    background: var(--code-bg);
+    color: var(--copper-ink);
+    padding: 0.08em 0.4em;
+    border-radius: 3px;
+    white-space: nowrap;
+  }
+
+  /* ---- Header block ---- */
+  .doc-header {
+    border-bottom: 2px solid var(--ink);
+    padding-bottom: 20px;
+    margin-bottom: 8px;
+  }
+
+  .eyebrow {
+    font-size: 0.72rem;
+    font-weight: 600;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--teal);
+    margin: 0 0 10px;
+  }
+
+  h1 {
+    font-size: clamp(1.9rem, 4.2vw, 2.5rem);
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    margin: 0 0 10px;
+    text-wrap: balance;
+  }
+
+  .doc-scope {
+    font-family: "IBM Plex Serif", serif;
+    font-size: 1.05rem;
+    color: var(--muted);
+    max-width: 62ch;
+    margin: 0 0 18px;
+  }
+
+  .doc-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 28px;
+    font-size: 0.78rem;
+    color: var(--faint);
+    letter-spacing: 0.02em;
+  }
+  .doc-meta strong { color: var(--muted); font-weight: 600; }
+
+  /* ---- Index ---- */
+  .idx {
+    margin: 34px 0 48px;
+    padding: 22px 24px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    box-shadow: var(--shadow);
+  }
+  .idx-title {
+    font-size: 0.72rem;
+    font-weight: 600;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--faint);
+    margin: 0 0 14px;
+  }
+  .idx ol {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    columns: 2;
+    column-gap: 32px;
+  }
+  .idx li { break-inside: avoid; margin-bottom: 8px; }
+  .idx a {
+    display: flex;
+    gap: 10px;
+    font-size: 0.94rem;
+    color: var(--ink);
+    text-decoration: none;
+    padding: 3px 0;
+  }
+  .idx a:hover { color: var(--copper); }
+  .idx .num {
+    color: var(--copper);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    min-width: 1.4em;
+  }
+
+  /* ---- Sections ---- */
+  section {
+    margin: 0 0 52px;
+    padding-left: 22px;
+    border-left: 3px solid var(--line);
+    position: relative;
+  }
+  section .tag {
+    position: absolute;
+    left: -3px;
+    top: -30px;
+    font-size: 0.72rem;
+    font-weight: 600;
+    letter-spacing: 0.1em;
+    color: var(--copper);
+    background: var(--bg);
+    padding-right: 8px;
+  }
+
+  h2 {
+    font-size: 1.36rem;
+    font-weight: 700;
+    letter-spacing: -0.005em;
+    margin: 0 0 6px;
+    text-wrap: balance;
+    color: var(--ink);
+  }
+  .section-dek {
+    font-size: 0.96rem;
+    color: var(--muted);
+    max-width: 58ch;
+    margin: 0 0 20px;
+  }
+
+  h3 {
+    font-size: 1.02rem;
+    font-weight: 600;
+    color: var(--copper-ink);
+    margin: 26px 0 10px;
+    letter-spacing: 0.005em;
+  }
+  section > h3:first-of-type { margin-top: 22px; }
+
+  p { margin: 0 0 14px; max-width: 66ch; }
+
+  ul.facts {
+    list-style: none;
+    margin: 0 0 6px;
+    padding: 0;
+    max-width: 66ch;
+  }
+  ul.facts > li {
+    position: relative;
+    padding-left: 20px;
+    margin-bottom: 12px;
+  }
+  ul.facts > li::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 0.62em;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--teal);
+  }
+  ul.facts > li > strong { color: var(--ink); font-weight: 600; }
+
+  .callout {
+    background: var(--copper-soft);
+    border: 1px solid var(--line);
+    border-left: 3px solid var(--copper);
+    border-radius: 4px;
+    padding: 14px 18px;
+    margin: 16px 0 20px;
+    font-size: 0.95rem;
+    max-width: 66ch;
+  }
+  .callout strong { color: var(--copper-ink); }
+
+  .decision {
+    background: var(--teal-soft);
+    border: 1px solid var(--line);
+    border-left: 3px solid var(--teal);
+    border-radius: 4px;
+    padding: 14px 18px;
+    margin: 16px 0 20px;
+    font-size: 0.95rem;
+    max-width: 66ch;
+  }
+  .decision .label {
+    display: block;
+    font-family: "IBM Plex Sans Condensed", sans-serif;
+    font-size: 0.68rem;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--teal);
+    margin-bottom: 6px;
+  }
+
+  .table-wrap { overflow-x: auto; margin: 8px 0 22px; }
+  table {
+    border-collapse: collapse;
+    width: 100%;
+    font-size: 0.88rem;
+    min-width: 460px;
+  }
+  th, td {
+    text-align: left;
+    padding: 8px 14px 8px 0;
+    border-bottom: 1px solid var(--line);
+    vertical-align: top;
+  }
+  th {
+    font-family: "IBM Plex Sans Condensed", sans-serif;
+    font-size: 0.72rem;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--faint);
+  }
+  td.num { font-variant-numeric: tabular-nums; }
+
+  .divider {
+    border: none;
+    border-top: 1px solid var(--line);
+    margin: 8px 0 40px;
+  }
+
+  footer {
+    margin-top: 24px;
+    padding-top: 18px;
+    border-top: 1px solid var(--line);
+    font-size: 0.8rem;
+    color: var(--faint);
+  }
+
+  @media (max-width: 560px) {
+    .idx ol { columns: 1; }
+    section { padding-left: 16px; }
+    section .tag { position: static; display: inline-block; margin-bottom: 6px; background: none; padding: 0; }
+  }
+</style>
+
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Condensed:wght@500;600;700&family=IBM+Plex+Serif:ital,wght@0,400;0,600;1,400&family=IBM+Plex+Mono:wght@500&display=swap">
+
+<div class="page">
+
+  <div class="doc-header">
+    <p class="eyebrow">Reference &middot; Command Station / RailCom Detector Program</p>
+    <h1>RailCom Detection Reference</h1>
+    <p class="doc-scope">A consolidated record of what this program has established, across circuit design, the RP2350 firmware platform, and sourcing — organized by subject, not by when it was learned.</p>
+    <div class="doc-meta">
+      <span><strong>Scope</strong> CommandStation &middot; Booster &middot; standalone RailCom Detector</span>
+      <span><strong>Status</strong> knowledge digest, not a change log</span>
+    </div>
+  </div>
+
+  <nav class="idx">
+    <p class="idx-title">Contents</p>
+    <ol>
+      <li><a href="#architecture"><span class="num">01</span> System architecture</a></li>
+      <li><a href="#circuit"><span class="num">02</span> Detector circuit behavior</a></li>
+      <li><a href="#occupancy"><span class="num">03</span> Occupancy add-on reasoning</a></li>
+      <li><a href="#wiring"><span class="num">04</span> External wiring &amp; signal integrity</a></li>
+      <li><a href="#platform"><span class="num">05</span> RP2350 platform &amp; scaling limits</a></li>
+      <li><a href="#drv8874"><span class="num">06</span> DRV8874 motor driver</a></li>
+      <li><a href="#firmware"><span class="num">07</span> OpenDccCLib interface behavior</a></li>
+      <li><a href="#sourcing"><span class="num">08</span> Sourcing &amp; BOM corrections</a></li>
+    </ol>
+  </nav>
+
+  <section id="architecture">
+    <span class="tag">§01</span>
+    <h2>System architecture</h2>
+    <p class="section-dek">Why RailCom detection is three separate implementations, not one shared circuit or a relayed signal.</p>
+
+    <ul class="facts">
+      <li><strong>CommandStation's own detector only covers its own district.</strong> The "one global Channel 2 detector" on Main Track sees decoders on Main Track's own directly-driven section only — it does not extend across a repeater-fed remote booster's district.</li>
+      <li><strong><code>ALT_L</code>/<code>ALT_H</code> is a timing signal, not a current path.</strong> The NMRA S-9.1.2 Full Scale Power Station Interface tells a remote booster <em>when</em> the cutout happens (so it can tri-state its own output in step) — it carries no RailCom current itself. A decoder's reply current physically returns through whichever booster is actually driving that track section; that's Kirchhoff's law, not a protocol choice.</li>
+      <li>Confirmed against TCS's own B-106 booster documentation, which describes local detection per booster with report-back over LCC — not analog relay of RailCom data across boosters.</li>
+    </ul>
+
+    <div class="decision">
+      <span class="label">Decision</span>
+      Three separate implementations, matching that precedent:
+      <ul class="facts" style="margin-top:10px;">
+        <li><strong>CommandStation</strong> — detector built into its own schematic, covering Main Track's district.</li>
+        <li><strong>Booster</strong> — its own integrated detector on its own board, decoding locally and reporting to CommandStation over LCC as an event/datagram.</li>
+        <li><strong>Standalone RailCom Detector board</strong> — a separate, reusable breakout, not folded into either daughter board.</li>
+      </ul>
+    </div>
+
+    <h3>What RailCom detection actually is</h3>
+    <ul class="facts">
+      <li>It is tuned to the NMRA S-9.3.2 current-<em>modulation</em> signature during the brief DCC cutout window — not a general "any current present" test. A non-RailCom decoder's baseline current during that window has no defined relationship to the tuned threshold, so this circuit does not double as an occupancy detector on its own.</li>
+      <li>The sense resistor carries full rail current <em>continuously</em>, not just during the cutout window — which is what makes it possible to add a second, independently-thresholded, continuously-monitoring occupancy comparator reusing the same physical tap (see §03).</li>
+    </ul>
+  </section>
+
+  <section id="circuit">
+    <span class="tag">§02</span>
+    <h2>Detector circuit behavior</h2>
+    <p class="section-dek">Confirmed electrical facts about the window-comparator front end, and why it can't be freely combined across channels.</p>
+
+    <ul class="facts">
+      <li>The window comparator runs on a genuine <strong>split &plusmn;5V supply</strong>, not single-supply 5V/GND — confirmed against the real MTB-RC reference schematic, not assumed from its functional description.</li>
+      <li>The reference network is <strong>two separate 2-resistor dividers</strong> (one per comparator input), not one 3-resistor chain.</li>
+      <li>MOSFET body diodes are always physically present in a vertical MOSFET, regardless of whether a given schematic symbol draws them explicitly — a drafting choice, not a functional difference between two circuits that otherwise match.</li>
+    </ul>
+
+    <h3>Why one comparator IC can't serve two different track sections</h3>
+    <ul class="facts">
+      <li>A quad comparator's power pins (V+/GND) are shared across all four internal units on the die. "Spare" units can only be used by something referenced to the <strong>same floating analog domain</strong> — never by a second channel monitoring a physically different track section, since each needs its own independently-floating reference tied to its own sense point.</li>
+      <li>A real attempt to share one IC across two track channels produced concrete ERC errors (shorted regulator outputs, undriven regulators) that trace directly back to this constraint, not to wiring mistakes.</li>
+      <li>There's also a placement argument independent of the sharing question: each channel's sense tap wants to sit physically close to the track section it monitors, so combining channels on one board doesn't remove the long per-channel wire runs — it just relocates where they converge.</li>
+    </ul>
+
+    <div class="decision">
+      <span class="label">Decision</span>
+      Many single-channel boards, not one combined multi-channel board — swapping the quad LM339 (2 units always wasted per channel in this architecture) for the dual LM393 (no wasted capacity) on future single-channel builds.
+    </div>
+  </section>
+
+  <section id="occupancy">
+    <span class="tag">§03</span>
+    <h2>Occupancy add-on reasoning</h2>
+    <p class="section-dek">The sensitivity control and opto choice for the add-on occupancy channel, and why the obvious simpler options don't work.</p>
+
+    <h3>Why the sensitivity control is a dual-gang pot, not a single rheostat</h3>
+    <p>A window comparator's two thresholds sit as mirror images around a center point. A single 3-terminal potentiometer wired as a rheostat can't adjust both symmetrically — moving its wiper grows one leg while shrinking the other, which shifts the window's <em>center</em>, not its <em>width</em>. A genuine dual-gang potentiometer (two independent resistive elements sharing one mechanical shaft) is required so one knob adjusts both legs together, preserving the center while changing sensitivity.</p>
+
+    <h3>Why the occupancy opto isn't the same part as the RailCom opto</h3>
+    <ul class="facts">
+      <li>The RailCom channel's opto (6N137) is chosen for speed — RailCom is a real 250kbps signal. Occupancy is a slow occupied/not-occupied level with no timing requirement, so that speed is wasted there.</li>
+      <li>Settled on the Würth 140814241110 instead — the same part already used on Booster for its own shutdown/alarm optos, avoiding a new part number in the project's BOM for a role that didn't need one.</li>
+    </ul>
+
+    <div class="callout">
+      <strong>Dead end investigated and ruled out:</strong> RRCirKits' BOD-8 board (initial inspiration for a pot-adjustable sensitivity control) turned out, on checking its actual manual, to sense occupancy via current-transformer coils clamped around the feeder — a different sensing technology from this design's series-shunt-resistor approach, and not directly portable.
+    </div>
+  </section>
+
+  <section id="wiring">
+    <span class="tag">§04</span>
+    <h2>External wiring &amp; signal integrity</h2>
+    <p class="section-dek">Why the board's six external wires split into two very different distance/routing regimes.</p>
+
+    <p>The rail tap sits <em>upstream</em> of the opto-isolation boundary — still in the millivolt-level analog domain. Everything else (RX, power, occupancy) sits downstream of it, in ordinary 3.3V digital logic. That boundary, not the connector count, is what actually governs distance tolerance.</p>
+
+    <h3>Rail tap — proximity matters, inches not feet</h3>
+    <p>The sense resistor develops on the order of 1.5&ndash;2mV per amp of track current, against comparator windows sized in the tens of millivolts. Any wire between the real feeder and the sense resistor adds series resistance/inductance directly into that measurement, and acts as an unshielded antenna exactly where sensitivity is highest.</p>
+
+    <h3>The four digital-side wires — ordinary logic, much more tolerant</h3>
+    <ul class="facts">
+      <li><strong>Power</strong> — limited only by IR drop; the digital-side draw is small enough that several meters of ordinary wire is fine.</li>
+      <li><strong>RailCom RX</strong> — a real 250kbps signal; reflections aren't a practical concern at that rate over short runs, but an unshielded run through a noisy layout is a real EMI-pickup risk. No bench-validated distance figure exists for this project.</li>
+      <li><strong>Occupancy</strong> — not timing-sensitive at all, actively driven rather than floating, the most tolerant signal of the four.</li>
+    </ul>
+
+    <h3>Twisted-pair rule: pair a signal with what it's actually measured against</h3>
+    <p>A receiving GPIO thresholds a signal against its own local ground, not against the supply rail — so the wire that has to be tightly coupled to a digital signal for noise cancellation to work is its ground return, even when the supply rail is technically part of the same switching current loop. That loop's fast-edge behavior is dominated by decoupling right at the driver, not by what happens along the cable.</p>
+  </section>
+
+  <section id="platform">
+    <span class="tag">§05</span>
+    <h2>RP2350 platform &amp; scaling limits</h2>
+    <p class="section-dek">What actually caps how many detector boards one processor node can service — and it isn't pin count.</p>
+
+    <ul class="facts">
+      <li>A plain digital input can go on <strong>any</strong> GPIO. A hardware UART's RX function cannot — it's restricted to a small, chip-defined set of pins per UART peripheral.</li>
+      <li>The RP2350 has exactly <strong>two</strong> hardware UART peripherals, each able to actively receive on one pin at a time. That's a hard ceiling of two simultaneous hardware-UART RailCom channels per node, independent of how many raw GPIOs are physically free.</li>
+      <li>RP2350 adds a second UART pin-select path (an auxiliary function beyond the RP2040's original one) that widens which GPIOs can reach each UART's RX/TX — but only on a firmware core version that actually implements it.</li>
+    </ul>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Peripheral</th><th>Confirmed valid RX pins (RP2350A)</th></tr></thead>
+        <tbody>
+          <tr><td>UART0</td><td class="num"><span class="pin">1, 3, 13, 15, 17, 19, 29</span></td></tr>
+          <tr><td>UART1</td><td class="num"><span class="pin">5, 7, 9, 11, 21, 23, 25, 27</span></td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>Confirmed ADC-capable pins on the same chip: <span class="pin">gp26</span>=ADC0, <span class="pin">gp27</span>=ADC1, <span class="pin">gp28</span>=ADC2, <span class="pin">gp29</span>=ADC3.</p>
+
+    <div class="callout">
+      <strong>A real bug this surfaced:</strong> CommandStation's RailCom RX had been assigned to a pin that isn't a valid RX pin for the UART peripheral it was paired with — it would have failed the first time that code path actually ran, caught before that code was ever written. Resolved by pairing RailCom RX with the UART peripheral/pin combination that's actually valid, and moving the signal it displaced onto a pin confirmed to still support the ADC function that signal needs.
+    </div>
+
+    <h3>What actually limits multi-detector deployments</h3>
+    <ul class="facts">
+      <li>Occupancy-only inputs scale with however many spare GPIOs remain — no peripheral constraint.</li>
+      <li>RailCom-monitoring channels cap at two per node under hardware UART. In practice, a single 3-pin IO header can host at most <strong>one</strong> valid RX line, since only one of its three pins turns out to be RX-capable on either UART at all.</li>
+    </ul>
+
+    <div class="decision">
+      <span class="label">Decision</span>
+      A hardware-UART ceiling of one to two channels defeats the standalone detector board's whole premise of attaching several units to one otherwise-unused node. Further development of that use case is decided to go through PIO-based receive capture instead of further UART pin-shuffling — the RP2350's PIO blocks can decode a UART-shaped signal on essentially any GPIO, independent of the fixed hardware-UART pin set. Not yet built anywhere in this project.
+      <br><br>
+      This does not apply to CommandStation or Booster's own integrated detectors — each needs only one RailCom channel, so the ceiling never binds for them and their hardware-UART implementations are fine to remain as they are.
+    </div>
+  </section>
+
+  <section id="drv8874">
+    <span class="tag">§06</span>
+    <h2>DRV8874 motor driver</h2>
+    <p class="section-dek">Facts confirmed during main and service track bring-up.</p>
+
+    <ul class="facts">
+      <li>The bare DRV8874 IC has no separate "VIN" pin — only VM. VIN is purely a carrier-board construct (a reverse-voltage-protection MOSFET, zener, and pull-up resistor added on top of the bare IC).</li>
+      <li>Default/undriven state is fully off: sleep, enable, and phase inputs all sit low.</li>
+      <li>Operating range is 4.5&ndash;37V. Under-voltage can trigger the chip's own protection, and the resulting fault can <strong>latch</strong> even after the supply voltage is corrected — clearing it needs a sleep-pin toggle or a full power cycle, not just fixing the voltage.</li>
+      <li>The current-limit reference voltage can be safely shared between two channels, because it's a high-impedance input — the actual per-channel current-limit difference comes from each channel's own separate sense-scaling resistor, not from the shared reference itself.</li>
+      <li>The processor's own ADC reference pin happens to share the name "VREF" with the driver's own current-limit reference pin — a coincidental naming collision between two unrelated signals, not a wire that should ever be shared between them.</li>
+    </ul>
+  </section>
+
+  <section id="firmware">
+    <span class="tag">§07</span>
+    <h2>OpenDccCLib interface behavior</h2>
+    <p class="section-dek">How the DCC library's application-facing interface actually behaves, confirmed by reading its source rather than assuming symmetry.</p>
+
+    <ul class="facts">
+      <li>The library's config interface has a real two-tier structure: fields the application sets on an outer struct aren't necessarily all consumed downstream. Service track's own power-state field is genuinely unused by the library — main track's equivalent field is used, service track's deliberately is not.</li>
+      <li>This is intentional on the library's part, not a bug: service track's power sequencing is left for the application to manage directly, since (unlike main track) it isn't meant to stay powered continuously.</li>
+      <li>The application-facing interface structs for main track and service track can differ in which members they define — symmetry between the two tracks' interfaces should be confirmed directly, not assumed.</li>
+    </ul>
+  </section>
+
+  <section id="sourcing">
+    <span class="tag">§08</span>
+    <h2>Sourcing &amp; BOM corrections</h2>
+    <p class="section-dek">Component-level corrections established against real datasheets and order history, not assumptions.</p>
+
+    <ul class="facts">
+      <li>The antiparallel diode pair needs a genuinely 3A-continuous part — the whole 1N5817/18/19 family is actually only 1A-continuous despite the naming similarity; 1N5822 is the correct 3A part in the same family.</li>
+      <li>A negative linear regulator required by the split-supply comparator design was missing from the original parts order entirely — not an oversight in the schematic, just never carried through to the BOM.</li>
+      <li>A part flagged as possibly wrong-polarity (unidirectional vs. bidirectional TVS) turned out to be a false alarm — an abbreviated order-history description had been misread; the manufacturer's own datasheet confirmed the part on hand is correct.</li>
+      <li>Some parts already on hand (via a separate retail channel) don't show up in a Mouser-order-history reconciliation — worth checking physical stock directly rather than trusting one order history as a complete inventory record.</li>
+      <li>The standalone RailCom Detector's parts are tracked inside CommandStation's own BOM, not a separate file — one combined order covers all three subsystems (CommandStation, Booster, RailCom Detector) by design.</li>
+    </ul>
+  </section>
+
+  <footer>
+    Facts as established as of this session. Where a figure is explicitly noted as not bench-validated above, treat it as reasoned guidance, not a measured result.
+  </footer>
+
+</div>
